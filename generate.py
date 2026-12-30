@@ -156,7 +156,7 @@ def main():
     parser.add_argument("--model", required=True, help="Local model directory or HF repo ID")
     parser.add_argument("--revision", help="Optional Hub revision or commit SHA")
     parser.add_argument("--prompt", required=True)
-    parser.add_argument("--mode", choices=["next", "key", "shuffled", "off"], default="next")
+    parser.add_argument("--mode", choices=["next", "key", "shuffled", "off", "mean"], default="next")
     parser.add_argument("--temperature", type=float, default=0.8, help="0 for greedy")
     parser.add_argument("--top-k", type=int, default=40, help="0 for the full valid vocabulary")
     parser.add_argument("--max-new-tokens", type=int, default=80)

@@ -94,7 +94,9 @@ class Block(nn.Module):
         for layer in (self.qkv, self.up):
             nn.init.normal_(layer.weight, std=0.8 / math.sqrt(w))
         for layer in (self.out, self.down):
-            nn.init.normal_(layer.weight, std=1 / math.sqrt(2 * c.depth * layer.in_features))
+            nn.init.normal_(
+                layer.weight, std=1 / math.sqrt(2 * c.depth * layer.in_features)
+            )
 
     def forward(self, x, cs, sn):
         batch, time, dim = x.shape
@@ -142,7 +144,11 @@ class Model(nn.Module):
             self.token_gate = tok_gate
             # Empty rows contribute no random noise. Gate.value has no bias.
             rows = 2 * c.buckets + 1
-            if self.word.weight.device.type == "cpu" and rows * c.token_dim >= 2**27:
+            if (
+                self.word.weight.device.type == "cpu"
+                and not torch.cuda.is_available()
+                and rows * c.token_dim >= 2**27
+            ):
                 # Large CPU smoke tests can use OS demand-zero pages. The BF16
                 # view shares storage and only touched pages need physical RAM.
                 import numpy as np
@@ -151,8 +157,14 @@ class Model(nn.Module):
                 w = w.view(torch.bfloat16)
             else:
                 w = torch.zeros(rows, c.token_dim, dtype=torch.bfloat16)
-            self.slots = nn.Embedding(rows, c.token_dim, padding_idx=0, sparse=True, _weight=w)
-            signs = torch.randint(0, 2, (256, c.token_dim), dtype=torch.int8).mul_(2).sub_(1)
+            self.slots = nn.Embedding(
+                rows, c.token_dim, padding_idx=0, sparse=True, _weight=w
+            )
+            signs = (
+                torch.randint(0, 2, (256, c.token_dim), dtype=torch.int8)
+                .mul_(2)
+                .sub_(1)
+            )
             self.register_buffer("signs", signs.bfloat16())
         self._block_fn = None
 
@@ -166,7 +178,9 @@ class Model(nn.Module):
             if name != "slots.weight":
                 yield p
 
-    def forward(self, ids, sentence=None, indices=None, targets=None, *, last_only=False):
+    def forward(
+        self, ids, sentence=None, indices=None, targets=None, *, last_only=False
+    ):
         """ids [B,T]. Sentence features [B,T,D] or [N,D] with indices [B,T].
 
         Indices of -1 or all-zero vectors mean no prior sentence. Other indices
@@ -186,7 +200,10 @@ class Model(nn.Module):
             row, sign = suffixes(ids, self.cfg.bos, self.cfg.buckets)
             tok = self.slots(row) * self.signs[sign]
             x = self.token_gate(x, tok.flatten(-2).to(dtype))
-        cs, sn = self.cos[:, : ids.size(1)].to(dtype), self.sin[:, : ids.size(1)].to(dtype)
+        cs, sn = (
+            self.cos[:, : ids.size(1)].to(dtype),
+            self.sin[:, : ids.size(1)].to(dtype),
+        )
         run = self._block_fn or Block.forward
         x = run(self.blocks[0], x, cs, sn)
         if self.cfg.sentence and sentence is not None and sentence.numel():
@@ -205,6 +222,7 @@ class Model(nn.Module):
         if targets is None:
             return logits
         from fast_loss import training_loss
+
         return training_loss(logits.flatten(0, 1), targets.reshape(-1).long())
 
 
@@ -232,7 +250,9 @@ class MatrixMuon(torch.optim.Optimizer):
             }
             for attr in ("qkv", "out", "up", "down")
         ]
-        super().__init__(groups, {"lr": lr, "weight_decay": weight_decay, "steps": steps})
+        super().__init__(
+            groups, {"lr": lr, "weight_decay": weight_decay, "steps": steps}
+        )
 
     @torch.no_grad()
     def step(self):
@@ -254,7 +274,9 @@ class MatrixMuon(torch.optim.Optimizer):
             avg = state["momentum"] = state["momentum"].to(dtype)
             avg.lerp_(grad, 1.0 - mu)
             grad.lerp_(avg, mu)
-            mats = grad.reshape(-1, grad.size(-1), grad.size(-1)) if group["qkv"] else grad
+            mats = (
+                grad.reshape(-1, grad.size(-1), grad.size(-1)) if group["qkv"] else grad
+            )
             scale = math.sqrt(max(1, mats.size(-2) / mats.size(-1)))
             direction = orthogonalize(mats, group["steps"]).reshape_as(grad)
             torch._foreach_mul_(ps, 1 - lr * group["weight_decay"])
@@ -303,10 +325,14 @@ class RowRMS(torch.optim.Optimizer):
         (p,) = group["params"]
         saved = state_dict["state"].get(state_dict["param_groups"][0]["params"][0], {})
         if "v" in saved:
-            self.state[p]["v"] = saved["v"].to(device=p.device, dtype=torch.float32, copy=True)
+            self.state[p]["v"] = saved["v"].to(
+                device=p.device, dtype=torch.float32, copy=True
+            )
 
 
-def build_optimizers(model, muon_lr=0.012, adam_lr=0.003, token_lr=0.003, weight_decay=0.01):
+def build_optimizers(
+    model, muon_lr=0.012, adam_lr=0.003, token_lr=0.003, weight_decay=0.01
+):
     """Step all optimizers after backward. Multiply each initial_lr by the schedule."""
     muon = MatrixMuon(model.blocks, muon_lr, weight_decay)
     aux = [p for name, p in model.named_parameters() if "_gate." in name]
@@ -314,7 +340,10 @@ def build_optimizers(model, muon_lr=0.012, adam_lr=0.003, token_lr=0.003, weight
     if aux:
         groups.append({"params": aux, "lr": adam_lr * 0.3})
     adam = torch.optim.AdamW(
-        groups, betas=(0.9, 0.95), weight_decay=weight_decay, fused=model.word.weight.is_cuda
+        groups,
+        betas=(0.9, 0.95),
+        weight_decay=weight_decay,
+        fused=model.word.weight.is_cuda,
     )
     opts = [muon, adam]
     if model.cfg.token:
