@@ -71,6 +71,11 @@ def main():
     group.add_argument("--reference-bucket", help="Read a shared merged reference")
     p.add_argument("--strategy", choices=["mean", "sampled"], default="mean")
     p.add_argument("--seconds", type=int, default=7200)
+    p.add_argument(
+        "--outer-timeout",
+        type=int,
+        help="Shorten only the upload buffer after an interrupted setup",
+    )
     p.add_argument("--revision", help="Git SHA corresponding to the checkout")
     p.add_argument(
         "--submit", action="store_true", help="Submit one paid job, otherwise dry run"
@@ -79,6 +84,10 @@ def main():
     args = p.parse_args()
     if not 600 <= args.seconds <= 7200:
         p.error("Expected between ten minutes and two hours")
+    reserve = min(360, args.seconds // 4)
+    timeout = args.outer_timeout or args.seconds
+    if not args.seconds - reserve // 2 <= timeout <= args.seconds:
+        p.error("Keep at least half the final upload buffer")
     code, digest = package()
     revision = (
         args.revision
@@ -102,7 +111,7 @@ def main():
         "--seconds",
         str(args.seconds),
         "--reserve",
-        str(min(360, args.seconds // 4)),
+        str(reserve),
     ]
     if args.no_compile:
         cmd += ["--no-compile"]
@@ -125,7 +134,7 @@ def main():
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     }
     print(
-        f"{args.arm} ({args.strategy}) -> {args.repo}, one H200, {args.seconds}s timeout, SHA256 {digest}",
+        f"{args.arm} ({args.strategy}) -> {args.repo}, one H200, {args.seconds - reserve}s cutoff, {timeout}s timeout, SHA256 {digest}",
         flush=True,
     )
     if not args.submit:
@@ -136,20 +145,26 @@ def main():
         p.error("Authenticate once with hf auth login")
     api = HfApi(token=token)
     user = api.whoami()["name"]
-    dest = api.model_info(args.repo)
+    dest = api.model_info(args.repo, files_metadata=True)
     if dest.private or not dest.id.startswith(user + "/") or dest.id != args.repo:
         p.error("Expected your own public destination")
-    if any(
-        f.rfilename in ("model.safetensors", "metrics.json", "bank.pt")
-        for f in dest.siblings
-    ):
+    if any(f.rfilename in ("model.safetensors", "metrics.json") for f in dest.siblings):
         p.error("Use a fresh destination to avoid overwriting a previous run")
+    existing = next((f for f in dest.siblings if f.rfilename == "bank.pt"), None)
+    if existing is not None and not args.bank_repo:
+        p.error("Destination already has a bank")
     if args.bank_repo:
-        bank = api.model_info(args.bank_repo)
+        bank = api.model_info(args.bank_repo, files_metadata=True)
         if bank.private or not any(f.rfilename == "bank.pt" for f in bank.siblings):
             p.error("Bank unavailable")
-        if args.arm == "both" and not any(f.rfilename == "metrics.json" for f in bank.siblings):
+        if args.arm == "both" and not any(
+            f.rfilename == "metrics.json" for f in bank.siblings
+        ):
             p.error("Wait for the first bank metrics before starting the matched run")
+        if existing is not None:
+            src = next(f for f in bank.siblings if f.rfilename == "bank.pt")
+            if not src.lfs or not existing.lfs or existing.lfs.sha256 != src.lfs.sha256:
+                p.error("The destination bank differs from the requested source")
         cmd.extend(["--bank-repo", bank.id, "--bank-revision", bank.sha])
     if args.reference_bucket:
         members = {f.path for f in api.list_bucket_tree(args.reference_bucket)}
@@ -170,7 +185,7 @@ def main():
         env=env,
         secrets={"HF_TOKEN": token},
         flavor="h200",
-        timeout=args.seconds,
+        timeout=timeout,
         attempts=1,
         name=title,
         namespace=user,
