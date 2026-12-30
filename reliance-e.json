@@ -1,0 +1,745 @@
+[
+  {
+    "windows": 128,
+    "context": 1024,
+    "scores": {
+      "next": {
+        "nll": 3.4257376547902822,
+        "delta_nll": 0.0,
+        "delta_ppl_pct": 0.0,
+        "windows_hurt": 0
+      },
+      "no_expert": {
+        "nll": 3.4300799164921045,
+        "delta_nll": 0.004342261701822281,
+        "delta_ppl_pct": 0.43517029807207336,
+        "windows_hurt": 118
+      },
+      "no_fast": {
+        "nll": 3.428719647228718,
+        "delta_nll": 0.0029819924384355545,
+        "delta_ppl_pct": 0.29864430006350645,
+        "windows_hurt": 87
+      },
+      "off": {
+        "nll": 3.4330140873789787,
+        "delta_nll": 0.00727643258869648,
+        "delta_ppl_pct": 0.7302970151519065,
+        "windows_hurt": 118
+      }
+    },
+    "mean_gate": {
+      "reader4": 0.004238298943164409,
+      "reader8": 0.3013973670313135,
+      "fast": 0.5346089601516724
+    },
+    "revision": "a5df6571e0ab48b0ba6ab1bfd759716c01221abc",
+    "repo": "MichelNivard/DualEngram-100M-Token-E",
+    "validation_digest": "6e1857b80372d6251d262909b77d4593567afe01f036d2b54319e2ac327fad96",
+    "last_logged_step": 2850,
+    "last_logged_tokens": 373555200,
+    "final": false,
+    "route_stats": {
+      "4": {
+        "positions": 131072,
+        "selections": 1048576,
+        "rows": 2433600,
+        "distinct_rows": 256,
+        "coverage": 0.0001051939513477975,
+        "top_1pct_share": 1.0,
+        "effective_rows": 35.37528725060328,
+        "unique_documents": 151,
+        "eligible_doc_pairs": 11325,
+        "token": {
+          "types": 4365,
+          "low_pairs": 3672672,
+          "high_pairs": 35204533,
+          "low_cosine": 0.06302294208647427,
+          "low_share": 0.7299567229107162,
+          "high_cosine": 0.12272627810433857,
+          "high_share": 0.7442602772285308,
+          "difference_pp": 1.4303554317814606
+        },
+        "bigram": {
+          "types": 3963,
+          "low_pairs": 206190,
+          "high_pairs": 921234,
+          "low_cosine": 0.06664304915391066,
+          "low_share": 0.8241373167191367,
+          "high_cosine": 0.12325944062247572,
+          "high_share": 0.8314504234820459,
+          "difference_pp": 0.7313106762909224
+        },
+        "trigram": {
+          "types": 1074,
+          "low_pairs": 15362,
+          "high_pairs": 29729,
+          "low_cosine": 0.06868737214393635,
+          "low_share": 0.856434687573803,
+          "high_cosine": 0.12117029463270898,
+          "high_share": 0.8608588953089634,
+          "difference_pp": 0.4424207735160375
+        }
+      },
+      "8": {
+        "positions": 131072,
+        "selections": 1048576,
+        "rows": 2433600,
+        "distinct_rows": 1429,
+        "coverage": 0.0005871959237343853,
+        "top_1pct_share": 1.0,
+        "effective_rows": 69.80136465428174,
+        "unique_documents": 151,
+        "eligible_doc_pairs": 11325,
+        "token": {
+          "types": 4365,
+          "low_pairs": 3672672,
+          "high_pairs": 35204533,
+          "low_cosine": 0.06302294208647427,
+          "low_share": 0.6106059524069652,
+          "high_cosine": 0.12272627810433857,
+          "high_share": 0.6246982000501895,
+          "difference_pp": 1.4092247643224305
+        },
+        "bigram": {
+          "types": 3963,
+          "low_pairs": 206190,
+          "high_pairs": 921234,
+          "low_cosine": 0.06664304915391066,
+          "low_share": 0.7596324919331573,
+          "high_cosine": 0.12325944062247572,
+          "high_share": 0.7682892754634482,
+          "difference_pp": 0.8656783530290955
+        },
+        "trigram": {
+          "types": 1074,
+          "low_pairs": 15362,
+          "high_pairs": 29729,
+          "low_cosine": 0.06868737214393635,
+          "low_share": 0.8048356193574278,
+          "high_cosine": 0.12117029463270898,
+          "high_share": 0.8144447926665693,
+          "difference_pp": 0.9609173309141638
+        }
+      }
+    }
+  },
+  {
+    "windows": 128,
+    "context": 1024,
+    "scores": {
+      "next": {
+        "nll": 3.270366471260786,
+        "delta_nll": 0.0,
+        "delta_ppl_pct": 0.0,
+        "windows_hurt": 0
+      },
+      "no_expert": {
+        "nll": 3.2799963168799877,
+        "delta_nll": 0.00962984561920166,
+        "delta_ppl_pct": 0.9676361777099801,
+        "windows_hurt": 122
+      },
+      "no_fast": {
+        "nll": 3.272892316803336,
+        "delta_nll": 0.002525845542550087,
+        "delta_ppl_pct": 0.252903817787117,
+        "windows_hurt": 95
+      },
+      "off": {
+        "nll": 3.2823094092309475,
+        "delta_nll": 0.011942937970161438,
+        "delta_ppl_pct": 1.2014539614592121,
+        "windows_hurt": 125
+      }
+    },
+    "mean_gate": {
+      "reader4": 0.02685470538563095,
+      "reader8": 0.5645006652921438,
+      "fast": 0.48939430341124535
+    },
+    "revision": "5dc0c056a3b0916dacf27d8a8a399e5e8b6bd580",
+    "repo": "MichelNivard/DualEngram-100M-Token-E",
+    "validation_digest": "6e1857b80372d6251d262909b77d4593567afe01f036d2b54319e2ac327fad96",
+    "last_logged_step": 6700,
+    "last_logged_tokens": 878182400,
+    "final": false,
+    "route_stats": {
+      "4": {
+        "positions": 131072,
+        "selections": 1048576,
+        "rows": 2433600,
+        "distinct_rows": 303,
+        "coverage": 0.0001245069033530572,
+        "top_1pct_share": 1.0,
+        "effective_rows": 28.62715597556112,
+        "unique_documents": 151,
+        "eligible_doc_pairs": 11325,
+        "token": {
+          "types": 4365,
+          "low_pairs": 3672672,
+          "high_pairs": 35204533,
+          "low_cosine": 0.06302294208647427,
+          "low_share": 0.7417510989711965,
+          "high_cosine": 0.12272627810433857,
+          "high_share": 0.7498924822430652,
+          "difference_pp": 0.8141383271868629
+        },
+        "bigram": {
+          "types": 3963,
+          "low_pairs": 206190,
+          "high_pairs": 921234,
+          "low_cosine": 0.06664304915391066,
+          "low_share": 0.8482023403782026,
+          "high_cosine": 0.12325944062247572,
+          "high_share": 0.8521105746951194,
+          "difference_pp": 0.39082343169168005
+        },
+        "trigram": {
+          "types": 1074,
+          "low_pairs": 15362,
+          "high_pairs": 29729,
+          "low_cosine": 0.06868737214393635,
+          "low_share": 0.8870409879170932,
+          "high_cosine": 0.12117029463270898,
+          "high_share": 0.885689604729673,
+          "difference_pp": -0.13513831874202495
+        }
+      },
+      "8": {
+        "positions": 131072,
+        "selections": 1048576,
+        "rows": 2433600,
+        "distinct_rows": 1361,
+        "coverage": 0.0005592537804076265,
+        "top_1pct_share": 1.0,
+        "effective_rows": 49.50163635574142,
+        "unique_documents": 151,
+        "eligible_doc_pairs": 11325,
+        "token": {
+          "types": 4365,
+          "low_pairs": 3672672,
+          "high_pairs": 35204533,
+          "low_cosine": 0.06302294208647427,
+          "low_share": 0.7032052149265372,
+          "high_cosine": 0.12272627810433857,
+          "high_share": 0.7088002640748453,
+          "difference_pp": 0.5595049148308094
+        },
+        "bigram": {
+          "types": 3963,
+          "low_pairs": 206190,
+          "high_pairs": 921234,
+          "low_cosine": 0.06664304915391066,
+          "low_share": 0.7913830391760435,
+          "high_cosine": 0.12325944062247572,
+          "high_share": 0.7982466292479193,
+          "difference_pp": 0.6863590071875858
+        },
+        "trigram": {
+          "types": 1074,
+          "low_pairs": 15362,
+          "high_pairs": 29729,
+          "low_cosine": 0.06868737214393635,
+          "low_share": 0.8220806976575085,
+          "high_cosine": 0.12117029463270898,
+          "high_share": 0.8236690085738627,
+          "difference_pp": 0.15883109163542497
+        }
+      }
+    }
+  },
+  {
+    "windows": 128,
+    "context": 1024,
+    "scores": {
+      "next": {
+        "nll": 3.2183483447879553,
+        "delta_nll": 0.0,
+        "delta_ppl_pct": 0.0,
+        "windows_hurt": 0
+      },
+      "no_expert": {
+        "nll": 3.2307089809328318,
+        "delta_nll": 0.01236063614487648,
+        "delta_ppl_pct": 1.243734453684907,
+        "windows_hurt": 125
+      },
+      "no_fast": {
+        "nll": 3.220621332526207,
+        "delta_nll": 0.002272987738251686,
+        "delta_ppl_pct": 0.2275572933215226,
+        "windows_hurt": 91
+      },
+      "off": {
+        "nll": 3.232853915542364,
+        "delta_nll": 0.014505570754408836,
+        "delta_ppl_pct": 1.46112870859561,
+        "windows_hurt": 124
+      }
+    },
+    "mean_gate": {
+      "reader4": 0.06260974606266245,
+      "reader8": 0.6202142729889601,
+      "fast": 0.4602132646832615
+    },
+    "revision": "b15d07a931d5fad3ed849016ecea5c119eaddf7a",
+    "repo": "MichelNivard/DualEngram-100M-Token-E",
+    "validation_digest": "6e1857b80372d6251d262909b77d4593567afe01f036d2b54319e2ac327fad96",
+    "last_logged_step": 10600,
+    "last_logged_tokens": 1389363200,
+    "final": false,
+    "route_stats": {
+      "4": {
+        "positions": 131072,
+        "selections": 1048576,
+        "rows": 2433600,
+        "distinct_rows": 258,
+        "coverage": 0.00010601577909270217,
+        "top_1pct_share": 1.0,
+        "effective_rows": 39.15822697701642,
+        "unique_documents": 151,
+        "eligible_doc_pairs": 11325,
+        "token": {
+          "types": 4365,
+          "low_pairs": 3672672,
+          "high_pairs": 35204533,
+          "low_cosine": 0.06302294208647427,
+          "low_share": 0.6857617373685231,
+          "high_cosine": 0.12272627810433857,
+          "high_share": 0.6940572948872664,
+          "difference_pp": 0.8295557518743263
+        },
+        "bigram": {
+          "types": 3963,
+          "low_pairs": 206190,
+          "high_pairs": 921234,
+          "low_cosine": 0.06664304915391066,
+          "low_share": 0.7927209405890967,
+          "high_cosine": 0.12325944062247572,
+          "high_share": 0.8004280946703382,
+          "difference_pp": 0.7707154081241536
+        },
+        "trigram": {
+          "types": 1074,
+          "low_pairs": 15362,
+          "high_pairs": 29729,
+          "low_cosine": 0.06868737214393635,
+          "low_share": 0.839194106121131,
+          "high_cosine": 0.12117029463270898,
+          "high_share": 0.8416752091387675,
+          "difference_pp": 0.24811030176365328
+        }
+      },
+      "8": {
+        "positions": 131072,
+        "selections": 1048576,
+        "rows": 2433600,
+        "distinct_rows": 1225,
+        "coverage": 0.0005033694937541091,
+        "top_1pct_share": 1.0,
+        "effective_rows": 50.34070021608913,
+        "unique_documents": 151,
+        "eligible_doc_pairs": 11325,
+        "token": {
+          "types": 4365,
+          "low_pairs": 3672672,
+          "high_pairs": 35204533,
+          "low_cosine": 0.06302294208647427,
+          "low_share": 0.6913936186390336,
+          "high_cosine": 0.12272627810433857,
+          "high_share": 0.698708625612993,
+          "difference_pp": 0.7315006973959328
+        },
+        "bigram": {
+          "types": 3963,
+          "low_pairs": 206190,
+          "high_pairs": 921234,
+          "low_cosine": 0.06664304915391066,
+          "low_share": 0.7794565945285337,
+          "high_cosine": 0.12325944062247572,
+          "high_share": 0.79041547740164,
+          "difference_pp": 1.0958882873106262
+        },
+        "trigram": {
+          "types": 1074,
+          "low_pairs": 15362,
+          "high_pairs": 29729,
+          "low_cosine": 0.06868737214393635,
+          "low_share": 0.8014252434481988,
+          "high_cosine": 0.12117029463270898,
+          "high_share": 0.8141617756283441,
+          "difference_pp": 1.2736532180145448
+        }
+      }
+    }
+  },
+  {
+    "windows": 128,
+    "context": 1024,
+    "scores": {},
+    "mean_gate": {
+      "reader4": 0.08753635577159002,
+      "reader8": 0.7105468008667231,
+      "fast": 0.39912712783552706
+    },
+    "revision": "e1b51536a38f7d4eb65ecd34ca4986a80ce787cc",
+    "repo": "MichelNivard/DualEngram-100M-Token-E",
+    "validation_digest": "6e1857b80372d6251d262909b77d4593567afe01f036d2b54319e2ac327fad96",
+    "last_logged_step": 14450,
+    "last_logged_tokens": 1893990400,
+    "final": false,
+    "route_stats": {
+      "4": {
+        "positions": 131072,
+        "selections": 1048576,
+        "rows": 2433600,
+        "distinct_rows": 409,
+        "coverage": 0.0001680637738330046,
+        "top_1pct_share": 1.0,
+        "effective_rows": 48.14534857647424,
+        "unique_documents": 151,
+        "eligible_doc_pairs": 11325,
+        "token": {
+          "types": 4365,
+          "low_pairs": 3672672,
+          "high_pairs": 35204533,
+          "low_cosine": 0.06302294208647427,
+          "low_share": 0.6491838172459263,
+          "high_cosine": 0.12272627810433857,
+          "high_share": 0.6610352212265318,
+          "difference_pp": 1.1851403980605488
+        },
+        "bigram": {
+          "types": 3963,
+          "low_pairs": 206190,
+          "high_pairs": 921234,
+          "low_cosine": 0.06664304915391066,
+          "low_share": 0.7832779910744547,
+          "high_cosine": 0.12325944062247572,
+          "high_share": 0.7923812882072607,
+          "difference_pp": 0.9103297132805993
+        },
+        "trigram": {
+          "types": 1074,
+          "low_pairs": 15362,
+          "high_pairs": 29729,
+          "low_cosine": 0.06868737214393635,
+          "low_share": 0.8429209603025031,
+          "high_cosine": 0.12117029463270898,
+          "high_share": 0.8438426601577331,
+          "difference_pp": 0.09216998552300558
+        }
+      },
+      "8": {
+        "positions": 131072,
+        "selections": 1048576,
+        "rows": 2433600,
+        "distinct_rows": 676,
+        "coverage": 0.0002777777777777778,
+        "top_1pct_share": 1.0,
+        "effective_rows": 45.785812805558315,
+        "unique_documents": 151,
+        "eligible_doc_pairs": 11325,
+        "token": {
+          "types": 4365,
+          "low_pairs": 3672672,
+          "high_pairs": 35204533,
+          "low_cosine": 0.06302294208647427,
+          "low_share": 0.7018585619464408,
+          "high_cosine": 0.12272627810433857,
+          "high_share": 0.7077827439226705,
+          "difference_pp": 0.5924181976229688
+        },
+        "bigram": {
+          "types": 3963,
+          "low_pairs": 206190,
+          "high_pairs": 921234,
+          "low_cosine": 0.06664304915391066,
+          "low_share": 0.7903919763801189,
+          "high_cosine": 0.12325944062247572,
+          "high_share": 0.7979006486231317,
+          "difference_pp": 0.7508672243012712
+        },
+        "trigram": {
+          "types": 1074,
+          "low_pairs": 15362,
+          "high_pairs": 29729,
+          "low_cosine": 0.06868737214393635,
+          "low_share": 0.8088432988831207,
+          "high_cosine": 0.12117029463270898,
+          "high_share": 0.8190261422139418,
+          "difference_pp": 1.0182843330821023
+        }
+      }
+    }
+  },
+  {
+    "windows": 128,
+    "context": 1024,
+    "scores": {},
+    "mean_gate": {
+      "reader4": 0.060445873299613595,
+      "reader8": 0.6875796015374362,
+      "fast": 0.36217551748268306
+    },
+    "revision": "d16ee919a35c30fb84e24311c948fc41e4248f72",
+    "repo": "MichelNivard/DualEngram-100M-Token-E",
+    "validation_digest": "6e1857b80372d6251d262909b77d4593567afe01f036d2b54319e2ac327fad96",
+    "last_logged_step": 18350,
+    "last_logged_tokens": 2405171200,
+    "final": false,
+    "route_stats": {
+      "4": {
+        "positions": 131072,
+        "selections": 1048576,
+        "rows": 2433600,
+        "distinct_rows": 450,
+        "coverage": 0.0001849112426035503,
+        "top_1pct_share": 1.0,
+        "effective_rows": 48.764767214297486,
+        "unique_documents": 151,
+        "eligible_doc_pairs": 11325,
+        "token": {
+          "types": 4365,
+          "low_pairs": 3672672,
+          "high_pairs": 35204533,
+          "low_cosine": 0.06302294208647427,
+          "low_share": 0.6563577489278457,
+          "high_cosine": 0.12272627810433857,
+          "high_share": 0.6659264482268866,
+          "difference_pp": 0.9568699299040886
+        },
+        "bigram": {
+          "types": 3963,
+          "low_pairs": 206190,
+          "high_pairs": 921234,
+          "low_cosine": 0.06664304915391066,
+          "low_share": 0.7819970240430092,
+          "high_cosine": 0.12325944062247572,
+          "high_share": 0.7936937999756467,
+          "difference_pp": 1.169677593263742
+        },
+        "trigram": {
+          "types": 1074,
+          "low_pairs": 15362,
+          "high_pairs": 29729,
+          "low_cosine": 0.06868737214393635,
+          "low_share": 0.8379672130836247,
+          "high_cosine": 0.12117029463270898,
+          "high_share": 0.8453220242349303,
+          "difference_pp": 0.7354811151305666
+        }
+      },
+      "8": {
+        "positions": 131072,
+        "selections": 1048576,
+        "rows": 2433600,
+        "distinct_rows": 353,
+        "coverage": 0.0001450525969756739,
+        "top_1pct_share": 1.0,
+        "effective_rows": 42.8791557788277,
+        "unique_documents": 151,
+        "eligible_doc_pairs": 11325,
+        "token": {
+          "types": 4365,
+          "low_pairs": 3672672,
+          "high_pairs": 35204533,
+          "low_cosine": 0.06302294208647427,
+          "low_share": 0.7210772732520864,
+          "high_cosine": 0.12272627810433857,
+          "high_share": 0.7266868420187131,
+          "difference_pp": 0.5609568766626793
+        },
+        "bigram": {
+          "types": 3963,
+          "low_pairs": 206190,
+          "high_pairs": 921234,
+          "low_cosine": 0.06664304915391066,
+          "low_share": 0.7973283306704878,
+          "high_cosine": 0.12325944062247572,
+          "high_share": 0.8077802180375946,
+          "difference_pp": 1.0451887367106802
+        },
+        "trigram": {
+          "types": 1074,
+          "low_pairs": 15362,
+          "high_pairs": 29729,
+          "low_cosine": 0.06868737214393635,
+          "low_share": 0.8156051903912568,
+          "high_cosine": 0.12117029463270898,
+          "high_share": 0.8289454173257202,
+          "difference_pp": 1.3340226934463433
+        }
+      }
+    }
+  },
+  {
+    "windows": 128,
+    "context": 1024,
+    "scores": {},
+    "mean_gate": {
+      "reader4": 0.06224482681136578,
+      "reader8": 0.666412390070036,
+      "fast": 0.3430968886241317
+    },
+    "balance_replay": {
+      "4": {
+        "rate": 0.02,
+        "group_size": 256,
+        "updates": 256,
+        "calibration_positions": 65536,
+        "test_start": 66560,
+        "test_positions": 64512,
+        "retained": 0.0008079892113095238,
+        "original": {
+          "distinct": 410,
+          "effective": 51.243887373127386,
+          "row": {
+            "distinct": 132,
+            "effective": 9.347295723033318
+          },
+          "col": {
+            "distinct": 115,
+            "effective": 9.518514433309559
+          }
+        },
+        "balanced": {
+          "distinct": 208141,
+          "effective": 130631.29762713387,
+          "row": {
+            "distinct": 1554,
+            "effective": 1355.9074812192405
+          },
+          "col": {
+            "distinct": 1540,
+            "effective": 1337.531421139533
+          }
+        }
+      },
+      "8": {
+        "rate": 0.02,
+        "group_size": 256,
+        "updates": 256,
+        "calibration_positions": 65536,
+        "test_start": 66560,
+        "test_positions": 64512,
+        "retained": 0.0001453218005952381,
+        "original": {
+          "distinct": 273,
+          "effective": 42.98931845826086,
+          "row": {
+            "distinct": 58,
+            "effective": 7.454857095211865
+          },
+          "col": {
+            "distinct": 98,
+            "effective": 6.65546263135358
+          }
+        },
+        "balanced": {
+          "distinct": 287720,
+          "effective": 212832.41304373535,
+          "row": {
+            "distinct": 1560,
+            "effective": 1345.5453873845106
+          },
+          "col": {
+            "distinct": 1560,
+            "effective": 1354.1281698251867
+          }
+        }
+      }
+    },
+    "revision": "7a8b7d4b2e9f1deac16e673a4df2d88a5e25692d",
+    "repo": "MichelNivard/DualEngram-100M-Token-E",
+    "validation_digest": "6e1857b80372d6251d262909b77d4593567afe01f036d2b54319e2ac327fad96",
+    "last_logged_step": 19200,
+    "last_logged_tokens": 2516582400,
+    "final": true,
+    "route_stats": {
+      "4": {
+        "positions": 131072,
+        "selections": 1048576,
+        "rows": 2433600,
+        "distinct_rows": 482,
+        "coverage": 0.000198060486522025,
+        "top_1pct_share": 1.0,
+        "effective_rows": 51.73618028992679,
+        "unique_documents": 151,
+        "eligible_doc_pairs": 11325,
+        "token": {
+          "types": 4365,
+          "low_pairs": 3672672,
+          "high_pairs": 35204533,
+          "low_cosine": 0.06302294208647427,
+          "low_share": 0.6459322955529359,
+          "high_cosine": 0.12272627810433857,
+          "high_share": 0.6577234208880903,
+          "difference_pp": 1.1791125335154495
+        },
+        "bigram": {
+          "types": 3963,
+          "low_pairs": 206190,
+          "high_pairs": 921234,
+          "low_cosine": 0.06664304915391066,
+          "low_share": 0.7750006658844936,
+          "high_cosine": 0.12325944062247572,
+          "high_share": 0.7870616480492801,
+          "difference_pp": 1.2060982164786542
+        },
+        "trigram": {
+          "types": 1074,
+          "low_pairs": 15362,
+          "high_pairs": 29729,
+          "low_cosine": 0.06868737214393635,
+          "low_share": 0.8318492358313737,
+          "high_cosine": 0.12117029463270898,
+          "high_share": 0.8391629738263932,
+          "difference_pp": 0.7313737995019506
+        }
+      },
+      "8": {
+        "positions": 131072,
+        "selections": 1048576,
+        "rows": 2433600,
+        "distinct_rows": 344,
+        "coverage": 0.0001413543721236029,
+        "top_1pct_share": 1.0,
+        "effective_rows": 43.59765132627107,
+        "unique_documents": 151,
+        "eligible_doc_pairs": 11325,
+        "token": {
+          "types": 4365,
+          "low_pairs": 3672672,
+          "high_pairs": 35204533,
+          "low_cosine": 0.06302294208647427,
+          "low_share": 0.7188531505325558,
+          "high_cosine": 0.12272627810433857,
+          "high_share": 0.7256292297335111,
+          "difference_pp": 0.6776079200955182
+        },
+        "bigram": {
+          "types": 3963,
+          "low_pairs": 206190,
+          "high_pairs": 921234,
+          "low_cosine": 0.06664304915391066,
+          "low_share": 0.7971270619900243,
+          "high_cosine": 0.12325944062247572,
+          "high_share": 0.8064341021980967,
+          "difference_pp": 0.9307040208072479
+        },
+        "trigram": {
+          "types": 1074,
+          "low_pairs": 15362,
+          "high_pairs": 29729,
+          "low_cosine": 0.06868737214393635,
+          "low_share": 0.8151525825680376,
+          "high_cosine": 0.12117029463270898,
+          "high_share": 0.8263271277902003,
+          "difference_pp": 1.1174545222162802
+        }
+      }
+    }
+  }
+]

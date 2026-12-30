@@ -109,6 +109,12 @@ def main():
     p.add_argument("--fused-rows", action="store_true")
     p.add_argument("--graph-fast", action="store_true")
     p.add_argument(
+        "--expert-balance",
+        type=float,
+        default=0.0,
+        help="Model E only. Marginal router bias update rate per optimizer step.",
+    )
+    p.add_argument(
         "--restart-revision",
         help="Exact prior public revision with only interrupted metrics and no weights",
     )
@@ -121,6 +127,8 @@ def main():
         p.error("These settings require the layer-2 experiments")
     if args.graph_fast and not args.model_e:
         p.error("Only Model E has fast document memory")
+    if not 0 <= args.expert_balance <= 1 or (args.expert_balance and not args.model_e):
+        p.error("--expert-balance requires --model-e and a rate in [0,1]")
     if (args.layer2 or args.model_e) and args.arm != "token":
         p.error("--layer2 and --model-e require --arm token")
     no_sentence = args.arm in ("plain", "token")
@@ -180,6 +188,8 @@ def main():
         cmd += ["--fused-rows"]
     if args.graph_fast:
         cmd += ["--graph-fast"]
+    if args.expert_balance:
+        cmd += ["--expert-balance", str(args.expert_balance)]
     if args.learned:
         cmd += ["--learned"]
     if args.reference_bucket:
@@ -258,6 +268,8 @@ def main():
     )
     if args.model_e or args.layer2:
         title += "-e" if args.model_e else "-l2"
+        if args.expert_balance:
+            title += "-balanced"
         if args.steps:
             title += f"-s{args.steps}"
     if any(

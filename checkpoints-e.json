@@ -1,0 +1,26 @@
+{
+  "token-l2": {
+    "repo": "MichelNivard/DualEngram-100M-Token-L2",
+    "training_sha256": "bfaddf8eccda2b72935556bf2716ed6c788421b3853185a1c61477253ed4e2cc",
+    "revision": "1559b1c7bf02d08143db2c22be6df1ae87ae7053",
+    "code_revision": "9675013eb7243353cb657b19b5b542d1f72c14bb",
+    "source_sha256": "2d01939e0d3b12ffc069cb3d2d9fbf3d04f47d72dccb98757d2c00d169b30a70",
+    "tokens": 2516582400,
+    "weight_bytes": 3088490020,
+    "weight_sha256": "fa59298293d6353a63387563db573dc468358a072be980815ed35b7765f7822c",
+    "trainable": 1443193665,
+    "elapsed_s": 4133.47
+  },
+  "token-e": {
+    "repo": "MichelNivard/DualEngram-100M-Token-E",
+    "training_sha256": "bfaddf8eccda2b72935556bf2716ed6c788421b3853185a1c61477253ed4e2cc",
+    "revision": "7a8b7d4b2e9f1deac16e673a4df2d88a5e25692d",
+    "code_revision": "9675013eb7243353cb657b19b5b542d1f72c14bb",
+    "source_sha256": "2d01939e0d3b12ffc069cb3d2d9fbf3d04f47d72dccb98757d2c00d169b30a70",
+    "tokens": 2516582400,
+    "weight_bytes": 5586855208,
+    "weight_sha256": "4d38879a8711213de4a4ada8bf2cfdbb5d19942824dbd8b7bde0f2b68f3c8461",
+    "trainable": 2690786180,
+    "elapsed_s": 6004.64
+  }
+}

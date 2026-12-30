@@ -1,6 +1,8 @@
 # DualEngram 100M
 
-**Follow-up experiment** · [Layer-2 token memory and Model E](MODEL-E.md) compares a matched token-only control with a model that also has persistent experts and writable document memory. The original eight runs below use the original token gate location.
+**[Layer-2 token memory and Model E](MODEL-E.md)** · Both models trained on the same 2,516,582,400 tokens with a shared cooldown. Final held-out loss was 3.042416 for Token L2 and 3.042332 for Model E. Turning off Model E’s persistent experts raised its perplexity by 2.86%. The separately trained control matched it within 0.01%. This follow-up uses a later token gate than the original eight models below.
+
+[Equal-token curves](EQUAL-TOKENS.md) · [Final scores](RESULTS-E.md) · [Expert routing and branch removal](RELIANCE-E.md) · [Checkpoint revisions](checkpoints-e.json)
 
 Which information helps a small language model predict the next token? We test three types of sentence memory against a decoder without sentence memory. The bank can return the average continuation of similar sentences, one real continuation, or a vector learned directly from the language modeling loss. We train each version with and without a separate memory for local token sequences. All eight models share a 101M-parameter decoder architecture, starting seed, text order and held-out examples.
 

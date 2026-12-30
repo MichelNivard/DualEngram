@@ -41,6 +41,7 @@ class Config:
     fast_side: int = 128
     fast_dim: int = 128
     fast_chunk: int = 128
+    expert_balance: float = 0.0
 
     def __post_init__(self):
         if self.token_layer not in (1, 2) or self.token_layer > self.depth:
@@ -49,6 +50,10 @@ class Config:
             raise ValueError("Layer 2 requires a token model without a sentence bank")
         if self.layer_e and (self.token_layer != 2 or self.depth < 8):
             raise ValueError("Model E needs layer-2 token memory and at least 8 blocks")
+        if not 0 <= self.expert_balance <= 1 or (
+            self.expert_balance and not self.layer_e
+        ):
+            raise ValueError("Expert balancing requires Model E and a rate in [0, 1]")
         if type(self.learned_rows) is not int or self.learned_rows < 0:
             raise ValueError("learned_rows must be a nonnegative integer")
         if self.learned_rows and not self.sentence:
@@ -193,7 +198,11 @@ class Model(nn.Module):
             from fast_memory import FastMemory
 
             self.expert = ExpertMemory(
-                c.width, slots_side=c.expert_side, dim=c.expert_dim, topk=8
+                c.width,
+                slots_side=c.expert_side,
+                dim=c.expert_dim,
+                topk=8,
+                balance_rate=c.expert_balance,
             )
             self.fast = FastMemory(
                 c.width,

@@ -9,6 +9,18 @@ We compare two new models trained from scratch on FineWeb-Edu. The gate combinin
 | 7 | Standard block | Fast-weight product-key memory before attention |
 | Other blocks | Standard block | Standard block |
 
+### Matched results
+
+Both jobs completed. The entire training stream and all 412 logged learning rate multipliers matched. On 1,048,576 held-out tokens, Token L2 reached 3.042416 nats per token and Model E reached 3.042332. That amounts to 0.0083% lower perplexity for E in one seed. The two jobs ran for 69 and 101 minutes including final publication.
+
+[Final scores and interventions](RESULTS-E.md) · [Curves at equal tokens](EQUAL-TOKENS.md) · [Routing diagnostics](RELIANCE-E.md) · [Public weight hashes and revisions](checkpoints-e.json)
+
+![Validation loss at matching training tokens](equal-tokens.png)
+
+After warmup, Model E had lower loss at 13 of 25 matched interim evaluations. It won six of seven checks from 1.107B tokens through the start of cooldown, then two of eight during cooldown. The gap did not widen consistently. These comparisons use a repeated validation prefix. They are descriptive and share both data and training history.
+
+Disabling persistent experts in the final Model E increased perplexity by 2.86%, disabling fast memory increased it by 0.17%, and removing both increased it by 3.01%. Yet the control trained without either matched Model E. The distinction between reliance at inference and improvement from training with an architectural feature matters here. Although 2,210,887 rows had received an update at some point in training, the held-out routing traces show that the learned readers concentrated their selections on a tiny fraction of this table.
+
 ### Persistent and writable memory
 
 Both new branches add a gated residual before the specified block. Full causal attention and dense feed-forward layers stay in all 11 blocks. No sentence bank or Wikipedia index is used. Each model starts from the same random initialization of common parameters, including the bigram and trigram gate.
@@ -57,6 +69,7 @@ python -m unittest -v test_layer2 test_fast_memory test_expert_memory test_compa
 python train.py --arm token --layer2 --smoke --fixture --out smoke-l2
 python train.py --arm token --model-e --smoke --fixture --out smoke-e
 python compare_e.py --out results
+python reliance_report.py --out results
 python exposure_e.py --out results
 python generate.py --model MichelNivard/DualEngram-100M-Token-E --prompt "The rain had stopped." --max-new-tokens 40
 ```
@@ -67,3 +80,23 @@ For a new experiment use fresh public model repositories belonging to the authen
 python launch.py --arm token --layer2 --repo OWNER/PROJECT-Token-L2 --steps 19200 --micro-batch 128 --fused-rows
 python launch.py --arm token --model-e --repo OWNER/PROJECT-Token-E --steps 19200 --micro-batch 128 --fused-rows
 ```
+
+### Optional balancing for the next experiment
+
+The matched checkpoints above were trained at [9675013](https://github.com/MichelNivard/DualEngram/commit/9675013eb7243353cb657b19b5b542d1f72c14bb) with balancing disabled. The active router became much more concentrated than the cumulative number of updated rows suggested. The [checkpoint diagnostics](RELIANCE-E.md) show how we measured this.
+
+The [original PKM study](https://arxiv.org/abs/1907.05242) and [PEER](https://arxiv.org/abs/2407.04153) investigated query batch normalization to increase usage. A normalization that mixes current and future positions during training would violate our causal constraint. We instead implemented an optional variant of [loss-free load balancing](https://arxiv.org/abs/2408.15664) for product keys. It has a separate row and column bias at each reader. This preserves exact additive product-key retrieval with 6,240 additional FP32 values (24,960 bytes) across both layers.
+
+1. For selection, add the row and column biases to their respective dot products scaled by the square root of the subkey dimension. Choose the top eight pairs. Use the original unadjusted scores for their mixture weights.
+2. Count the row and column selections of those eight addresses across all microbatches in one optimizer step. For each half, let `m` be the mean count and `c` the subkey count. Add `rate * (m - c) / (m + c)` to its bias, then subtract the mean bias of that half. Skip empty steps. Each update only affects future batches. Evaluation and generation keep the saved biases fixed.
+3. At each log point, measure the number of distinct joint addresses, entropy-based effective counts for both halves and their pairs, and the largest share going to one address. These are counts from the last optimizer update. A pair of balanced marginal distributions can still concentrate on the diagonal of a large table.
+
+Use the same seed, packed data, step count and schedule. The rate of 0.02 is an initial hypothesis. The command below is a dry run. The acceptance criterion for a trained variant is a lower held-out loss at equal tokens. Greater usage by itself is insufficient.
+
+```bash
+python launch.py --arm token --model-e --repo OWNER/PROJECT-Token-E-Balanced --steps 19200 --micro-batch 128 --fused-rows --expert-balance 0.02
+python -m unittest -v test_balanced_expert test_reliance_e test_route_reuse
+```
+
+The [frozen query test](balance_probe.py) changes only the biases on an isolated copy of the router. On the same 64,512 held-out positions, it increased the number of distinct experts from 410 to 208,141 at layer 4 and from 273 to 287,720 at layer 8. Less than 0.1% of the original selections survived at either layer. A retrofit can send queries to experts that never learned the corresponding information. Train the balanced model from scratch to test prediction quality.
+

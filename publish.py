@@ -35,6 +35,10 @@ _STEP = {
     "lr_fraction",
     "expert_used",
     "peak_gb",
+} | {
+    f"expert{layer}_{key}"
+    for layer in (4, 8)
+    for key in ("rows", "effective", "row_effective", "col_effective", "peak_share")
 }
 _STATS = {
     "dense",
@@ -55,6 +59,7 @@ _STATS = {
     "fast_slots",
     "fast_chunk",
     "expert_lr",
+    "expert_balance",
     "target_steps",
     "tokens_per_step",
     "pack_batch",
@@ -209,7 +214,11 @@ class Publisher:
         ):
             raise ValueError("Arm and model memory switches differ")
         self.config = asdict(cfg)
-        if not all(type(v) in (int, bool) for v in self.config.values()):
+        if not all(
+            type(v) in (int, bool)
+            or (k == "expert_balance" and type(v) is float and 0 <= v <= 1)
+            for k, v in self.config.items()
+        ):
             raise ValueError("Expected numeric model configuration")
         if repo is not None and (
             not re.fullmatch(r"[\w.-]+/[\w.-]+", repo, re.ASCII)
@@ -348,6 +357,12 @@ class Publisher:
                         "and `off` to skip both while keeping token memory active."
                     )
             settings = stats.get("stats", {})
+            if cfg.get("expert_balance"):
+                description += (
+                    f"\n\nThis variant uses separate row and column selection biases for each reader. "
+                    f"After each training step, observed subkey loads adjust the biases at rate {cfg['expert_balance']}. "
+                    "At inference the biases are frozen. Selected experts mix using their original scores."
+                )
             target = settings.get("target_steps")
             if cfg["token_layer"] == 2 and target:
                 total = target * settings["tokens_per_step"]

@@ -398,6 +398,7 @@ def execute(args):
         context=args.context,
         token_layer=2 if args.layer2 or args.model_e else 1,
         layer_e=args.model_e,
+        expert_balance=args.expert_balance,
         token=args.arm in ("token", "both"),
         sentence=not no_sentence,
         learned_rows=len(bank) if args.learned else 0,
@@ -452,6 +453,7 @@ def execute(args):
             fast_slots=cfg.fast_side**2,
             fast_chunk=cfg.fast_chunk,
             expert_lr=args.slot_lr * 0.5,
+            expert_balance=cfg.expert_balance,
         )
     if args.learned:
         stats.update(
@@ -576,13 +578,17 @@ def execute(args):
         tokens += step_size
         done = step == args.steps or elapsed() - base >= budget
         at_decay = bool(args.steps and step == math.ceil(args.steps * 0.65))
-        if (
+        record = (
             step in (1, 5, 20)
             or step % 50 == 0
             or done
             or tokens >= next_val
             or at_decay
-        ):
+        )
+        routing = (
+            model.expert.update_balance(report=record) if cfg.expert_balance else {}
+        )
+        if record:
             if digest is not None:
                 stats["training_sha256"] = digest.hexdigest()
             train_nll = loss_total.item() / (step - last_step)
@@ -599,6 +605,7 @@ def execute(args):
                 lr_fraction=round(scale, 6),
             )
             if cfg.layer_e:
+                metrics.update(routing)
                 # RowRMS allocates one second moment per row. Positive entries
                 # count distinct rows that have received nonzero gradient.
                 moments = opts[-1].state[model.expert.slots.weight].get("v")
@@ -690,6 +697,12 @@ def parse(argv=None):
     )
     p.add_argument("--fused-rows", action="store_true")
     p.add_argument("--graph-fast", action="store_true")
+    p.add_argument(
+        "--expert-balance",
+        type=float,
+        default=0.0,
+        help="Model E only. Marginal router bias update rate per optimizer step.",
+    )
     p.add_argument("--workers", type=int, default=5)
     p.add_argument("--slots", type=int, default=2_500_000)
     p.add_argument("--val-tokens", type=int, default=1048576)
@@ -708,6 +721,8 @@ def parse(argv=None):
     a = p.parse_args(argv)
     if a.graph_fast and not a.model_e:
         p.error("--graph-fast requires --model-e")
+    if not 0 <= a.expert_balance <= 1 or (a.expert_balance and not a.model_e):
+        p.error("--expert-balance requires --model-e and a rate in [0,1]")
     if a.steps < 0 or a.micro_batch < 0:
         p.error("Expected nonnegative step count and microbatch")
     if (a.layer2 or a.model_e) and a.arm != "token":
