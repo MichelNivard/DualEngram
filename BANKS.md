@@ -59,3 +59,29 @@ python neighbors.py --model MichelNivard/DualEngram-100M-Sentence-Sampled --revi
 ```
 
 See the [paired comparison](probe.json), [mean-bank rank statistics](mean-neighbors.json) and [sampled-bank rank statistics](sampled-neighbors.json). The paired comparison uses a common centering vector. Each single-bank report centers using its own successor average. Those reports also give percentiles and results excluding near-exact matches.
+
+## How often do the learned values get selected?
+
+We replayed the fixed mean-address lookup over the first 100,000 nonzero completed sentence events in the training split, spanning 2,279,095 packed input tokens. Together the 800,000 selections touched **414,992** rows (16.60% of the table). Of those, 272,623 were selected once. The busiest 1% of all rows received 29.36% of selections and 29.75% of total mixture weight. In the second half of the sample, 46.11% of selections revisited a row already used in the first half.
+
+At this query rate 3.6 billion tokens would produce about 158 million reads, averaging 506 neighbor selections per active row. This projection describes an average over a skewed distribution. A row selected repeatedly in one optimizer step gets a combined update. Its training signal also depends on the weight, gate and loss gradient. CPU ranking uses FP32 and may differ slightly from GPU ranking.
+
+See the [training-prefix statistics](coverage.json). To repeat the measurement on the shared frozen addresses, run
+
+```bash
+python coverage_check.py --bank MichelNivard/DualEngram-100M-Sentence --revision 344419cfdc2b31d51193aa35f52b54dcd46e3080 --queries 100000 --output coverage-check.json
+```
+
+## When do the frozen sentence models use memory?
+
+At 504,627,200 training tokens (step 3,850), we replayed the same 131,072 validation targets with each sentence-only checkpoint held fixed. Entries show percentage increases in perplexity over that model's normal read. Off zeros the sentence feature. Shuffling reassigns values to addresses with one fixed permutation. These are interventions on already trained models. They do not measure the advantage of training with a bank over training without one.
+
+| Position after a detected boundary | Targets | Mean off | Mean shuffled | Sampled off | Sampled shuffled |
+|---|---:|---:|---:|---:|---:|
+| First | 5,986 | +0.913% | +0.938% | +0.589% | +0.802% |
+| 2–5 | 22,548 | +0.664% | +0.832% | +0.410% | +0.607% |
+| 6–16 | 48,918 | +0.448% | +0.687% | +0.330% | +0.512% |
+| 17 onward | 49,473 | +0.282% | +0.453% | +0.234% | +0.436% |
+| All targets | 131,072 | +0.432% | +0.617% | +0.310% | +0.498% |
+
+The early effect was strongest right after a new read. Position rows exclude 150 document-end targets and 3,997 other targets with no active address. The total includes these targets. This test used CPU FP32 and the model's punctuation rule. The more detailed generation analysis uses a separate sentence splitter. See the [mean results](early-mean.json) and [sampled results](early-sampled.json). Reproduce with `python early_ablation.py mean` and `python early_ablation.py sampled`.

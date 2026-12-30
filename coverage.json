@@ -1,0 +1,92 @@
+{
+  "queries": 100000,
+  "input_tokens": 2279095,
+  "rows": 2499763,
+  "visits": 800000,
+  "unique": 414992,
+  "unique_share": 0.16601253798860133,
+  "unseen": 2084771,
+  "singleton": 272623,
+  "singleton_share_of_seen": 0.6569355553842002,
+  "singleton_share_of_mass": 0.33651311574093007,
+  "twice_or_more": 142369,
+  "at_least_10": 5258,
+  "at_least_100": 114,
+  "max_visits": 761,
+  "max_mass": 733.3815840184689,
+  "unique_top1": 75704,
+  "top1_mean_weight": 0.23451371490955353,
+  "mean_effective_neighbors": 6.9384918212890625,
+  "effective_rows_visits": 49969.463972875325,
+  "effective_rows_weights": 11598.555818006265,
+  "effective_rows_token_weights": 21864.284805764957,
+  "token_positions_with_read": 2211422,
+  "token_share_with_read": 0.9703070736410725,
+  "avg_tokens_per_read": 22.11422,
+  "first_half_distinct": 248947,
+  "second_half_visits_seen_in_first": 0.4610775,
+  "second_half_mass_seen_in_first": 0.46174156665802,
+  "expected_distinct_if_uniform": 684618.5044775744,
+  "top_by_visits": {
+    "0.1%": {
+      "rows": 2500,
+      "cutoff_visits": 13,
+      "visit_share": 0.10344125,
+      "weight_share": 0.10509459424450868,
+      "token_weight_share": 0.07909779590969376,
+      "weight_share_if_ranked_by_weight": 0.11317510887322974
+    },
+    "1%": {
+      "rows": 24998,
+      "cutoff_visits": 4,
+      "visit_share": 0.2936,
+      "weight_share": 0.2975420250056326,
+      "token_weight_share": 0.26443236639601264,
+      "weight_share_if_ranked_by_weight": 0.3140143876706381
+    },
+    "5%": {
+      "rows": 124989,
+      "cutoff_visits": 2,
+      "visit_share": 0.61577125,
+      "weight_share": 0.6201486032285057,
+      "token_weight_share": 0.5963036479248465,
+      "weight_share_if_ranked_by_weight": 0.6425698827442908
+    },
+    "10%": {
+      "rows": 249977,
+      "cutoff_visits": 1,
+      "visit_share": 0.79373125,
+      "weight_share": 0.7963131804947141,
+      "token_weight_share": 0.7829623473000168,
+      "weight_share_if_ranked_by_weight": 0.8327185521316235
+    }
+  },
+  "projection": {
+    "tokens": 3600000000,
+    "reads": 157957435,
+    "visits": 1263659479,
+    "average_visits_per_row": 505.51171405933127,
+    "average_mass_per_row": 63.18896425741641
+  },
+  "settings": {
+    "dataset": "HuggingFaceFW/fineweb-edu",
+    "revision": "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
+    "sample": "10BT",
+    "split": "train",
+    "seed": 91,
+    "encoder": "minishlab/potion-base-8M",
+    "encoder_revision": "bf8b056651a2c21b8d2565580b8569da283cab23",
+    "target_tokens": 524288,
+    "token_width": 16384,
+    "bank": "local",
+    "bank_revision": null,
+    "support": 1000000000,
+    "pages": 8,
+    "neighbors": 8,
+    "temperature": 0.07,
+    "backend": "CPU fp32 scoring",
+    "sampling": "first nonzero complete sentence events at input positions used by training",
+    "ties": "fractional across cutoff rows",
+    "weighting": "per sentence event unless token-weighted"
+  }
+}

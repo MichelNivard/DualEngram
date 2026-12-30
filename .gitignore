@@ -6,3 +6,8 @@ result/
 *.pt
 *.safetensors
 .env
+topic-input.npz
+topic/
+
+distribution-input.npz
+generated-private/

@@ -11,6 +11,68 @@ Which information helps a small language model predict the next token? We test t
 | One real sentence and its successor per cluster | [Sentence-Sampled](https://huggingface.co/MichelNivard/DualEngram-100M-Sentence-Sampled) | [Both-Sampled](https://huggingface.co/MichelNivard/DualEngram-100M-Both-Sampled) |
 | Mean key and learned value | [Sentence-Learned](https://huggingface.co/MichelNivard/DualEngram-100M-Sentence-Learned) | [Both-Learned](https://huggingface.co/MichelNivard/DualEngram-100M-Both-Learned) |
 
+## What changed at the same time budget?
+
+**Token memory produced the largest improvement.** It reduced final perplexity from 21.828 to 20.219. Adding the mean sentence bank to token memory reduced it a further 0.48%, to 20.122. None of the three sentence-only models beat plain at the end of the run. This comparison uses the same 1,048,576 validation tokens, including 45,054 targets immediately after detected sentence boundaries.
+
+| Model | Training tokens | Validation loss | Perplexity | Top-1 accuracy | PPL change |
+|---|---:|---:|---:|---:|---:|
+| Plain | 4.082B | 3.08319 | 21.828 | 40.93% | – |
+| Mean sentence | 3.877B | 3.08887 | 21.952 | 40.85% | +0.57% |
+| Sampled sentence | 3.896B | 3.08451 | 21.857 | 40.89% | +0.13% |
+| Learned sentence | 3.731B | 3.08397 | 21.845 | 40.85% | +0.08% |
+| Token only | 3.894B | 3.00663 | 20.219 | 42.01% | −7.37% |
+| Token + mean | 3.721B | 3.00183 | **20.122** | **42.05%** | −0.48% |
+| Token + sampled | 3.676B | 3.00518 | 20.190 | 42.00% | −0.14% |
+| Token + learned | 3.525B | 3.01236 | 20.335 | 41.92% | +0.58% |
+
+The reference is plain for single-memory models and token-only for dual models. Loss is mean negative log likelihood in nats. The eight runs use one seed each. Small rankings may change across seeds.
+
+![Validation loss and change relative to matched controls](comparison.png)
+
+**Why do the later curves look so different?** The learning rate decays over the final 35% of the time budget. Slower models enter this phase after fewer tokens. At the last shared checkpoint of 3.423B tokens, learned sentence-only had 6.40% lower perplexity than plain. By the end, plain had trained on another 659M tokens and learned sentence-only on another 308M. Their final scores differed by just 0.08%. Equal token counts during cooldown mix memory effects with different points in the learning-rate schedule. The larger final evaluation also contains more documents. Compare models within the same evaluation.
+
+**Did the models use sentence memory?** Switching it off after training raised perplexity by 0.36–0.79%. The four frozen models changed by at most 0.12% in either direction when we replaced successors with the retrieved keys. These interventions show reliance on the extra input. They leave open how much storing the specific successor contributes over a representation of recent context. A separately trained key-only control would test that question more directly.
+
+[All checkpoints and interventions](RESULTS.md) · [Loss data](comparison.csv) · [Model revisions and checksums](checkpoints.json) · [Reproduction guide](EVALUATION.md)
+
+## Do adjacent sentences resemble the corpus?
+
+Using 1,024 held-out prompts, **all eight models generated adjacent sentences with higher average cosine similarity than in the source documents**. We use 256-dimensional Potion embeddings. The reference for each example consists of the actual next three sentences. The prompt is sentence 1. Sentence 2 is the first generated sentence or its counterpart in the corpus. W1 measures the distance between two distributions in cosine units. Smaller values indicate a closer match.
+
+| Model | W1 for 1→2 | W1 for 2→3 | W1 for 3→4 |
+|---|---:|---:|---:|
+| Plain | 0.0602 | 0.1056 | 0.1210 |
+| Mean sentence | 0.0612 | 0.1105 | 0.1249 |
+| Sampled sentence | **0.0416** | 0.0999 | 0.1274 |
+| Learned sentence | 0.0621 | 0.1113 | 0.1135 |
+| Token only | 0.0553 | **0.0866** | **0.0973** |
+| Token + mean | 0.0484 | 0.1069 | 0.1187 |
+| Token + sampled | 0.0638 | 0.1063 | 0.1215 |
+| Token + learned | 0.0522 | 0.1036 | 0.1151 |
+
+Sampled sentence-only came closest to the human distribution immediately after the prompt. Token-only came closest for both transitions between generated sentences. At 2→3 its mean was 0.426 versus 0.340 on the corresponding human pairs. For token + mean the figures were 0.445 and 0.339, with zero exact adjacent repeats in those 940 pairs. The shift extends across much of the distribution.
+
+![First transition between two generated sentences compared with human sentences 2 and 3](histograms-23.png)
+
+Each model uses all its scorable pairs, with a matching human reference. The same models had the smallest distances after restricting each transition to prompts scored for every model. Only 771, 596 and 491 prompts, respectively, met that stricter condition. These are exploratory findings from one training seed and one continuation per prompt at temperature 0.8 and top 40. Decoding choices, sentence segmentation and shared use of the bank encoder can affect the results.
+
+[All nine plots and paired intervals](DISTRIBUTIONS.md) · [Numeric scores](distributions.json) · [Summary CSV](distribution-summary.csv) · [Longer-prompt topic test](TOPIC.md) · [Longer-prompt adjacent pairs](ADJACENT.md)
+
+### How closely do the models follow the actual continuation?
+
+We also compare each generated sentence directly with the article’s sentence at the same position. On matched passages, all six models with a sentence bank lose less similarity from sentence 2 to sentence 4 than their respective controls. The mean difference in change is +0.0089 cosine units (95% prompt bootstrap interval −0.0002 to +0.0180). The models with a sentence bank start 0.0040 lower on average and finish 0.0049 higher (−0.0020 to +0.0118). Including every available fourth sentence reduces that final difference to +0.0020. There is little evidence that any bank reliably improves the match by sentence 4.
+
+The figure uses the 449 prompts with three valid sentences from every model. The comparisons above use the larger set of complete passages shared by each pair of models. A coherent continuation can take a different direction from the original author.
+
+![Cosine with the actual sentence at each position](alignment.png)
+
+[Paired comparisons and intervals](ALIGNMENT.md) · [Numeric scores](alignment.json) · [Summary CSV](alignment.csv)
+
+### Does the topic persist over a longer passage?
+
+In the independent 48-prompt pilot we removed copied and repeated four-token spans, then compared how well the first and last 64-token windows identified the original prompt by vocabulary. All six changes relative to the separately trained controls had paired 95% intervals including zero. Within the learned sentence-only checkpoint, enabling sentence reads improved this change by 0.0252 on 37 complete pairs (95% interval 0.0022 to 0.0488). It was the only one of six on/off comparisons with an interval excluding zero. This exploratory result needs replication.
+
 ## The billion-transition experiment
 
 **[Bank coverage and eight-neighbor diagnostics](BANKS.md)** · The two fixed banks cover 2,499,763 occupied cells from one billion transitions. On 20,000 held-out queries the mean bank predicts the next embedding with cosine 0.351, compared with 0.270 for the sampled bank. The language model experiments measure how much this information improves next-token prediction.
@@ -38,25 +100,30 @@ There are 2,499,763 active rows × 256 BF16 coordinates = **639,939,328 trainabl
 
 ## Run and compare
 
-Use Python 3.12 and install PyTorch for your device, then run these commands once the Hub models contain `model.safetensors`, `config.json` and, for the six models with sentence memory, `bank.pt`.
+Use Python 3.12 and install PyTorch for your device. The Hub models contain `model.safetensors`, `config.json` and, for the six models with sentence memory, `bank.pt`. The [evaluation guide](EVALUATION.md) covers the plots and both generation experiments.
 
 ```bash
 python -m pip install -r requirements.txt
 python generate.py --model MichelNivard/DualEngram-100M-Sentence --prompt "It began to rain." --max-new-tokens 64
 python generate.py --model MichelNivard/DualEngram-100M-Both-Sampled --prompt "It began to rain." --max-new-tokens 64
 python generate.py --model MichelNivard/DualEngram-100M-Sentence-Learned --prompt "It began to rain." --max-new-tokens 64
-python compare.py --plain --token --csv frozen-comparison.csv
+python eight.py --out results
 ```
 
 The six models with sentence memory train with `--read next`. For the learned models this selects the trained vectors. At inference, `--mode off` zeros the sentence branch and `shuffled` permutes value rows. The four frozen banks additionally support `key` to read the addresses and `mean` to approximate the search. The diagnostic `--mode mean` uses coarse page means and skips reranking. This last approximation is independent of the two bank designs. These interventions measure reliance on sentence memory with fixed weights. The independently trained Plain and Token controls omit sentence memory throughout, including the sentence encoder.
 
 The H200 time limit includes environment setup and publication. The loop reserves six minutes for evaluation and the last upload. Training uses 131,072 tokens per step across eight microbatches. Intermediate validation uses a fixed 131,072-token prefix at step 25 and then every 100,663,296 training tokens. Final evaluation uses 1,048,576 tokens per retrieval mode, including separate losses on the first token following sentence boundaries. Compare the latest common intermediate evaluation for equal training exposure. The timed final checkpoints can have different token counts and the learning rate decays with elapsed time. Each condition uses one seed.
 
+### Run details
+
+Each successful training job used one H200 and the same cutoff of 6,840 seconds from process startup, including setup and periodic uploads. Three earlier attempts exited during setup before any optimization. The successful mean dual run had a 7,080-second outer timeout and the others had 7,200 seconds. All finished within the available upload time. The eight successful jobs ran for about 15.25 GPU-hours combined. The 1,024-prompt generation job took a further 148 seconds on one H200. The smaller generation pilot ran on CPU.
+
 ## Reproduce training
 
-Run locally for a CPU check. The fixture still downloads the tokenizer and encoder. The real smoke test reads a small sample of FineWeb-Edu. The CPU tests use small banks.
+For a CPU check, install the evaluation dependencies too. The fixture downloads the tokenizer and encoder. The real smoke test reads a small sample of FineWeb-Edu. The CPU tests use small banks.
 
 ```bash
+python -m pip install -r evaluation.txt
 python -m unittest -v
 python train.py --arm both --smoke --fixture --out smoke
 python train.py --arm sentence --smoke --out real-data-smoke
