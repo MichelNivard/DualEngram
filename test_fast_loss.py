@@ -1,7 +1,12 @@
-"""Run python test_fast_loss.py. TRITON_INTERPRET=1 exercises kernels on CPU."""
+"""Run python test_fast_loss.py. TRITON_INTERPRET=1 exercises kernels on CPU.
+
+On a GPU with enough free memory, set BENCHMARK_FAST_LOSS=1 to measure
+the production shape, including backward and excluding the final projection.
+"""
 
 import os
 import unittest
+from statistics import median
 from unittest.mock import patch
 
 import torch
@@ -88,6 +93,49 @@ class FastLossTests(unittest.TestCase):
         (got,) = torch.autograd.grad(actual / 8, x)
         (ref,) = torch.autograd.grad(expected / 8, x)
         torch.testing.assert_close(got.float(), ref.float(), rtol=0.01, atol=1e-9)
+
+    @unittest.skipUnless(
+        os.getenv("BENCHMARK_FAST_LOSS") == "1"
+        and torch.cuda.is_available()
+        and fl.triton is not None
+        and torch.cuda.is_bf16_supported(),
+        "Optional large CUDA benchmark",
+    )
+    def test_benchmark_cuda(self):
+        rows, vocab = 16384, 50304
+        x = torch.randn(
+            rows, vocab, dtype=torch.bfloat16, device="cuda", requires_grad=True
+        )
+        y = torch.randint(vocab, (rows,), device="cuda")
+        self.assertTrue(fl._ready(x.device, vocab))
+
+        def step(fn):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                loss = fn(x, y)
+            torch.autograd.grad(loss / 8, x)
+
+        with patch.object(fl, "_ENABLED", True):
+            for fn in (F.cross_entropy, fl.training_loss):
+                for _ in range(3):
+                    step(fn)
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+                baseline = torch.cuda.memory_allocated()
+                pairs = [
+                    (
+                        torch.cuda.Event(enable_timing=True),
+                        torch.cuda.Event(enable_timing=True),
+                    )
+                    for _ in range(10)
+                ]
+                for start, end in pairs:
+                    start.record()
+                    step(fn)
+                    end.record()
+                torch.cuda.synchronize()
+                ms = median(start.elapsed_time(end) for start, end in pairs)
+                peak = torch.cuda.max_memory_allocated() - baseline
+                print(f"{fn.__name__} {ms:.2f} ms, {peak / 1e9:.2f} GB extra peak")
 
 
 if __name__ == "__main__":

@@ -10,9 +10,8 @@ import os
 import warnings
 
 import torch
-from torch.nn import functional as F
 from torch.autograd.function import once_differentiable
-
+from torch.nn import functional as F
 
 try:
     import triton
@@ -126,7 +125,7 @@ def _ready(device, vocab):
         try:
             _check(device, vocab)
             _CHECKED[key] = True
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Triton compiler errors vary by release
             _CHECKED[key] = False
             warnings.warn(
                 f"Tiled cross-entropy check failed ({type(exc).__name__}). Using PyTorch."
@@ -154,5 +153,6 @@ def training_loss(logits, targets):
     ):
         with torch.cuda.device(logits.device):
             if _ready(logits.device, logits.shape[1]):
-                return _TiledCE.apply(logits, targets)
+                with torch.autocast(device_type="cuda", enabled=False):
+                    return _TiledCE.apply(logits, targets)
     return F.cross_entropy(logits, targets, ignore_index=-100)

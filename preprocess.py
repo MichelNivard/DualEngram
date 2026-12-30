@@ -148,6 +148,24 @@ def merge(api, bucket, code):
             np.percentile(acc.counts[acc.counts > 0], [5, 25, 50, 75, 95, 99]).tolist(),
         )
     )
+    ranked = np.sort(acc.counts)[::-1]
+    stats["largest_cell_shares"] = {
+        str(k): float(ranked[:k].sum() / TOTAL) for k in (1, 10, 100, 1000, 25000)
+    }
+    stats["singletons"] = int((ranked == 1).sum())
+    # For two distinct examples in the same cell, the mean pairwise cosine
+    # equals (||sum(x)||^2-n)/(n*(n-1)). Average over non-singleton cells.
+    # Partial FP16 storage makes these estimates approximate.
+    for label, sums in (("address", acc.key_sums), ("successor", acc.value_sums)):
+        n = acc.counts.astype(np.float64)
+        good = n > 1
+        square = np.einsum("ij,ij->i", sums, sums, dtype=np.float64)
+        if good.any():
+            cosine = ((square - n)[good] / n[good]) / (n[good] - 1)
+            stats[label + "_within_cell_cosine"] = float(cosine.mean())
+        stats[label + "_global_mean_norm"] = float(
+            np.linalg.norm(sums.sum(axis=0, dtype=np.float64)) / TOTAL
+        )
     path = Path("merged.safetensors")
     acc.save(path)
     write_result(

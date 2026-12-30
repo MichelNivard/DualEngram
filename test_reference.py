@@ -48,7 +48,10 @@ class ReferenceTests(unittest.TestCase):
         save_file(
             self.tensors,
             self.file,
-            metadata={"format": "sentence-means-v1", "fingerprint": self.summary["fingerprint"]},
+            metadata={
+                "format": "sentence-means-v1",
+                "fingerprint": self.summary["fingerprint"],
+            },
         )
 
     def test_strategies(self):
@@ -65,7 +68,9 @@ class ReferenceTests(unittest.TestCase):
             torch.testing.assert_close(bank.values.argmax(1), idx + 3 + shift)
             expected_count = torch.tensor([100, 500, 999_999_400], dtype=torch.int32)
             torch.testing.assert_close(bank.counts, expected_count[idx])
-            self.assertTrue(bank.values.sum(1).eq(0.5 if strategy == "mean" else 1).all())
+            self.assertTrue(
+                bank.values.sum(1).eq(0.5 if strategy == "mean" else 1).all()
+            )
 
     def test_fetch_and_save(self):
         self.summary["sha256"] = hashlib.sha256(self.file.read_bytes()).hexdigest()
@@ -92,11 +97,55 @@ class ReferenceTests(unittest.TestCase):
             data["summary.json"].write_text(json.dumps(self.summary))
 
         with patch("huggingface_hub.HfApi.download_bucket_files", side_effect=fake):
-            bank, saved = make_memory(args, lambda _: self.fail("unexpected raw fetch"), "cpu")
+            bank, saved = make_memory(
+                args, lambda _: self.fail("unexpected raw fetch"), "cpu"
+            )
         self.assertEqual(saved, self.root / "bank.pt")
         reloaded = SentenceBank.load(saved)
         torch.testing.assert_close(bank.counts, reloaded.counts)
         torch.testing.assert_close(bank.values, reloaded.values)
+
+    def test_matched_banks(self):
+        from publish import _metrics
+
+        for strategy in ("mean", "sampled"):
+            bank = load_reference(self.file, self.summary, 7, strategy, "cpu")
+            bank.save(self.root / "bank.pt")
+            metrics = _metrics(dict(stats={"bank": bank.stats()}), "sentence")
+            (self.root / "metrics.json").write_text(json.dumps(metrics))
+            commit = "b" * 40
+            args = parse(
+                [
+                    "--arm",
+                    "both",
+                    "--out",
+                    str(self.root),
+                    "--slots",
+                    "7",
+                    "--bank-repo",
+                    "owner/sentence",
+                    "--bank-revision",
+                    commit,
+                    "--strategy",
+                    strategy,
+                ]
+            )
+
+            def fake(repo, name, revision):
+                self.assertEqual(repo, "owner/sentence")
+                self.assertEqual(revision, commit)
+                return str(self.root / name)
+
+            with patch("huggingface_hub.hf_hub_download", side_effect=fake):
+                matched, _ = make_memory(args, None, "cpu")
+                self.assertEqual(matched.stats(), bank.stats())
+                for key in bank._fields:
+                    torch.testing.assert_close(
+                        getattr(matched, key), getattr(bank, key)
+                    )
+                args.strategy = "mean" if strategy == "sampled" else "sampled"
+                with self.assertRaises(ValueError):
+                    make_memory(args, None, "cpu")
 
     def test_inconsistent_summary(self):
         for key, bad in [
@@ -128,15 +177,22 @@ class ReferenceTests(unittest.TestCase):
             def pairs(self):
                 return np.eye(2), np.eye(2)
 
-        with patch("huggingface_hub.HfApi.download_bucket_files", side_effect=AssertionError):
+        with patch(
+            "huggingface_hub.HfApi.download_bucket_files", side_effect=AssertionError
+        ):
             bank, _ = make_memory(args, lambda _: [Part()], "cpu")
         self.assertEqual(bank.stats()["transitions"], 2)
         smoke = parse(["--arm", "both", "--smoke", "--fixture"])
         self.assertIsNone(smoke.reference_bucket)
         for flag in ("--smoke", "--bank-repo"):
-            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            with (
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
                 extra = [flag] if flag == "--smoke" else [flag, "test/existing"]
-                parse(["--arm", "sentence", "--reference-bucket", "test/frozen", *extra])
+                parse(
+                    ["--arm", "sentence", "--reference-bucket", "test/frozen", *extra]
+                )
 
 
 if __name__ == "__main__":
