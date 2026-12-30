@@ -270,7 +270,7 @@ def evaluate(model, parts, bank, args, mode, limit):
             with torch.autocast(
                 "cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"
             ):
-                logits = model(x, feat, ids)
+                logits = model(x, feat, ids, mode=mode)
                 nll = F.cross_entropy(
                     logits.flatten(0, 1), y.flatten(), reduction="none"
                 )
@@ -365,18 +365,38 @@ def execute(args):
     torch.manual_seed(args.seed)
     cfg = Config(
         context=args.context,
+        token_layer=2 if args.layer2 or args.model_e else 1,
+        layer_e=args.model_e,
         token=args.arm in ("token", "both"),
         sentence=not no_sentence,
         learned_rows=len(bank) if args.learned else 0,
     )
     if args.smoke:
         cfg = dataclasses.replace(
-            cfg, width=48, heads=3, depth=2, buckets=1024, token_dim=12
+            cfg,
+            width=48,
+            heads=3,
+            depth=8 if args.model_e else 2,
+            buckets=1024,
+            token_dim=12,
+            expert_side=16,
+            expert_dim=16,
+            fast_side=16,
+            fast_dim=16,
+            fast_chunk=8,
         )
-    model = Model(cfg).to(device)
+    if cfg.token_layer == 2:
+        # Both new runs build their common parameters first, in identical order.
+        with torch.device(device):
+            model = Model(cfg)
+    else:
+        model = Model(cfg).to(device)
     stats = dict(
         dense=sum(x.numel() for x in model.dense_parameters()),
         token_table=model.slots.weight.numel() if cfg.token else 0,
+        token_layer=cfg.token_layer,
+        layer_e=cfg.layer_e,
+        source_sha256=os.getenv("DUAL_DIGEST", ""),
         seed=args.seed,
         torch=str(torch.__version__),
         data_revision=REVISION,
@@ -390,6 +410,13 @@ def execute(args):
     )
     if bank is not None:
         stats.update(bank=bank.stats(), encoder_revision=POTION_REV)
+    if cfg.layer_e:
+        stats.update(
+            expert_table=model.expert.slots.weight.numel(),
+            fast_slots=cfg.fast_side**2,
+            fast_chunk=cfg.fast_chunk,
+            expert_lr=args.slot_lr * 0.5,
+        )
     if args.learned:
         stats.update(
             learned_rows=cfg.learned_rows,
@@ -414,6 +441,20 @@ def execute(args):
         revision=os.environ.get("DUAL_REVISION", "local"),
     )
     val = validation_parts(source, args)
+    if cfg.token_layer == 2:
+        stats["validation_sha256"] = hashlib.sha256(
+            b"".join(
+                np.asarray(
+                    v.tokens[
+                        : ((len(v.tokens) - 1) // (args.batch * args.context))
+                        * (args.batch * args.context)
+                        + 1
+                    ],
+                    dtype="<u2",
+                ).tobytes()
+                for v in val
+            )
+        ).hexdigest()
     train = iter(stream(source, bank, args, device))
     opts = build_optimizers(
         model, muon_lr=args.muon_lr, adam_lr=args.adam_lr, token_lr=args.slot_lr
@@ -457,6 +498,15 @@ def execute(args):
                 log(stage="corpus_exhausted", step=step, discarded_microbatches=micro)
                 break
             x, y, feat, indices, _first = batch
+            if cfg.token_layer == 2 and step == 0 and micro == 0:
+                stats["first_batch_sha256"] = hashlib.sha256(
+                    x.detach().cpu().numpy().astype("<u2").tobytes()
+                ).hexdigest()
+                log(
+                    stage="input_check",
+                    validation_sha256=stats["validation_sha256"],
+                    first_batch_sha256=stats["first_batch_sha256"],
+                )
             with torch.autocast(
                 "cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"
             ):
@@ -486,6 +536,17 @@ def execute(args):
                 grad_norm=round(grad.item(), 4),
                 lr_fraction=round(scale, 6),
             )
+            if cfg.layer_e:
+                # RowRMS allocates one second moment per row. Positive entries
+                # count distinct rows that have received nonzero gradient.
+                moments = opts[-1].state[model.expert.slots.weight].get("v")
+                if moments is not None:
+                    metrics["expert_used"] = int(moments.count_nonzero().item())
+                metrics["peak_gb"] = (
+                    round(torch.cuda.max_memory_allocated() / 1e9, 3)
+                    if device.type == "cuda"
+                    else 0
+                )
             log(stage="training", **metrics)
             report["history"].append(metrics)
             report.update(metrics)
@@ -496,7 +557,10 @@ def execute(args):
             and not done
             and elapsed() - base < budget - 20
         ):
-            assess(["off" if no_sentence else "next"], min(args.val_tokens, 131072))
+            assess(
+                ["off" if no_sentence and cfg.token_layer == 1 else "next"],
+                min(args.val_tokens, 131072),
+            )
             if tokens >= next_val:
                 next_val += args.eval_interval
         if elapsed() >= checkpoint_at and not done and elapsed() - base < budget - 120:
@@ -512,6 +576,8 @@ def execute(args):
     modes = ["off"] if no_sentence else ["next", "off", "shuffled", "key", "mean"]
     if args.learned:
         modes = ["next", "off", "shuffled"]
+    if cfg.token_layer == 2:
+        modes = ["next", "no_fast", "no_expert", "off"] if cfg.layer_e else ["next"]
     assess(modes, args.val_tokens)
     report.update(elapsed_s=round(elapsed(), 2))
     if device.type == "cuda":
@@ -526,6 +592,14 @@ def parse(argv=None):
         "--arm", choices=["plain", "token", "sentence", "both"], required=True
     )
     p.add_argument("--out", type=Path, default=Path("result"))
+    p.add_argument(
+        "--layer2", action="store_true", help="Inject token memory before block 2"
+    )
+    p.add_argument(
+        "--model-e",
+        action="store_true",
+        help="Layer-2 token memory, shared experts and fast document memory",
+    )
     p.add_argument(
         "--repo", help="Pre-created Hugging Face model repo. Omit for local only."
     )
@@ -562,6 +636,8 @@ def parse(argv=None):
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--fixture", action="store_true")
     a = p.parse_args(argv)
+    if (a.layer2 or a.model_e) and a.arm != "token":
+        p.error("--layer2 and --model-e require --arm token")
     if a.learned and (a.read != "next" or a.strategy != "mean"):
         p.error("Learned values use --strategy mean and --read next")
     if a.arm in ("plain", "token") and (

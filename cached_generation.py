@@ -97,6 +97,7 @@ class CachedDecoder:
         if mode not in ("next", "off"):
             raise ValueError("Expected mode next or off")
         self.model = model
+        self.mode = mode
         self.position = 0
         self.encoder = None
         if c.sentence and mode == "next":
@@ -167,6 +168,12 @@ class CachedDecoder:
         m = self.model
         start = self.position
         end = start + ids.size(1)
+        if m.cfg.layer_e:
+            # Reconstruct the document-specific writes in causal chunk order.
+            self.position = end
+            return m(
+                self.tokens[:, :end].to(self.device), last_only=True, mode=self.mode
+            )[:, -1]
         x = norm(m.word(ids.to(self.device)))
         if m.cfg.token:
             # Suffix hashes need at most two preceding tokens, including
@@ -175,9 +182,12 @@ class CachedDecoder:
             rows, signs = suffixes(history.to(self.device), BOS, m.cfg.buckets)
             n = ids.size(1)
             tok = m.slots(rows[:, -n:]) * m.signs[signs[:, -n:]]
-            x = m.token_gate(x, tok.flatten(-2).float())
+            if m.cfg.token_layer == 1:
+                x = m.token_gate(x, tok.flatten(-2).float())
         cs, sn = m.cos[:, start:end], m.sin[:, start:end]
         for i, block in enumerate(m.blocks):
+            if m.cfg.token_layer == 2 and i == 1:
+                x = m.token_gate(x, tok.flatten(-2).float())
             x = _block(block, x, cs, sn, start, self.cache[i])
             if i == 0 and sentence is not None:
                 x = m.sentence_gate(x, sentence)

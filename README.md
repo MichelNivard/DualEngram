@@ -1,5 +1,7 @@
 # DualEngram 100M
 
+**Follow-up experiment** · [Layer-2 token memory and Model E](MODEL-E.md) compares a matched token-only control with a model that also has persistent experts and writable document memory. The original eight runs below use the original token gate location.
+
 Which information helps a small language model predict the next token? We test three types of sentence memory against a decoder without sentence memory. The bank can return the average continuation of similar sentences, one real continuation, or a vector learned directly from the language modeling loss. We train each version with and without a separate memory for local token sequences. All eight models share a 101M-parameter decoder architecture, starting seed, text order and held-out examples.
 
 [Hugging Face collection](https://huggingface.co/collections/MichelNivard/dualengram-100m) · [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) · [Sentence encoder](https://huggingface.co/minishlab/potion-base-8M)

@@ -34,8 +34,21 @@ class Config:
     buckets: int = 5242880  # per order, 2 orders
     token_dim: int = 128
     learned_rows: int = 0  # live sentence content rows, excluding padding
+    token_layer: int = 1  # 1-based position, before that block's attention
+    layer_e: bool = False
+    expert_side: int = 1560
+    expert_dim: int = 256
+    fast_side: int = 128
+    fast_dim: int = 128
+    fast_chunk: int = 128
 
     def __post_init__(self):
+        if self.token_layer not in (1, 2) or self.token_layer > self.depth:
+            raise ValueError("Token memory is supported at block 1 or 2")
+        if self.token_layer == 2 and (not self.token or self.sentence):
+            raise ValueError("Layer 2 requires a token model without a sentence bank")
+        if self.layer_e and (self.token_layer != 2 or self.depth < 8):
+            raise ValueError("Model E needs layer-2 token memory and at least 8 blocks")
         if type(self.learned_rows) is not int or self.learned_rows < 0:
             raise ValueError("learned_rows must be a nonnegative integer")
         if self.learned_rows and not self.sentence:
@@ -175,6 +188,21 @@ class Model(nn.Module):
             self.sentence_slots = _empty_slots(
                 c.learned_rows + 1, c.sentence_dim, self.word.weight.device
             )
+        if c.layer_e:
+            from expert_memory import ExpertMemory
+            from fast_memory import FastMemory
+
+            self.expert = ExpertMemory(
+                c.width, slots_side=c.expert_side, dim=c.expert_dim, topk=8
+            )
+            self.fast = FastMemory(
+                c.width,
+                slots_side=c.fast_side,
+                dim=c.fast_dim,
+                topk=8,
+                chunk=c.fast_chunk,
+                bos=c.bos,
+            )
         self._block_fn = None
 
     def compile_dense(self, **kwargs):
@@ -184,7 +212,11 @@ class Model(nn.Module):
 
     def dense_parameters(self):
         for name, p in self.named_parameters():
-            if name not in ("slots.weight", "sentence_slots.weight"):
+            if name not in (
+                "slots.weight",
+                "sentence_slots.weight",
+                "expert.slots.weight",
+            ):
                 yield p
 
     def _read_sentence_slots(self, rows, weights):
@@ -201,7 +233,14 @@ class Model(nn.Module):
         return (values.float() * weights.float().unsqueeze(-1)).sum(dim=1)
 
     def forward(
-        self, ids, sentence=None, indices=None, targets=None, *, last_only=False
+        self,
+        ids,
+        sentence=None,
+        indices=None,
+        targets=None,
+        *,
+        last_only=False,
+        mode="next",
     ):
         """ids [B,T]. Sentence features [B,T,D] or [N,D] with indices [B,T].
 
@@ -224,13 +263,18 @@ class Model(nn.Module):
         if self.cfg.token:
             row, sign = suffixes(ids, self.cfg.bos, self.cfg.buckets)
             tok = self.slots(row) * self.signs[sign]
-            x = self.token_gate(x, tok.flatten(-2).to(dtype))
+            if self.cfg.token_layer == 1:
+                x = self.token_gate(x, tok.flatten(-2).to(dtype))
         cs, sn = (
             self.cos[:, : ids.size(1)].to(dtype),
             self.sin[:, : ids.size(1)].to(dtype),
         )
         run = self._block_fn or Block.forward
         x = run(self.blocks[0], x, cs, sn)
+        if self.cfg.token_layer == 2:
+            x = self.token_gate(x, tok.flatten(-2).to(dtype))
+        if self.cfg.layer_e and mode not in ("next", "off", "no_fast", "no_expert"):
+            raise ValueError("Unsupported memory mode for Model E")
         if self.cfg.sentence and isinstance(sentence, tuple):
             sentence = self._read_sentence_slots(*sentence)
         if self.cfg.sentence and sentence is not None and sentence.numel():
@@ -240,6 +284,11 @@ class Model(nn.Module):
                 sentence.masked_fill_(indices.unsqueeze(-1) < 0, 0)
             x = self.sentence_gate(x, sentence.to(dtype))
         for i in range(1, self.cfg.depth):
+            if self.cfg.layer_e:
+                if i in (3, 7) and mode in ("next", "no_fast"):
+                    x = self.expert(x, (i - 3) // 4)
+                if i == 6 and mode in ("next", "no_expert"):
+                    x = self.fast(x, ids)
             x = run(self.blocks[i], x, cs, sn)
         if last_only:
             if targets is not None:
@@ -362,7 +411,14 @@ def build_optimizers(
 ):
     """Step all optimizers after backward. Multiply each initial_lr by the schedule."""
     muon = MatrixMuon(model.blocks, muon_lr, weight_decay)
-    aux = [p for name, p in model.named_parameters() if "_gate." in name]
+    aux = [
+        p
+        for name, p in model.named_parameters()
+        if (
+            name.startswith(("token_gate.", "sentence_gate.", "expert.", "fast."))
+            and name != "expert.slots.weight"
+        )
+    ]
     groups = [{"params": [model.word.weight], "lr": adam_lr}]
     if aux:
         groups.append({"params": aux, "lr": adam_lr * 0.3})
@@ -377,6 +433,8 @@ def build_optimizers(
         opts.append(RowRMS(model.slots.weight, token_lr))
     if model.cfg.learned_rows:
         opts.append(RowRMS(model.sentence_slots.weight, token_lr))
+    if model.cfg.layer_e:
+        opts.append(RowRMS(model.expert.slots.weight, token_lr * 0.5))
     for opt in opts:
         for group in opt.param_groups:
             group["initial_lr"] = group["lr"]

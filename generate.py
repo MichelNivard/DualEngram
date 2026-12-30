@@ -176,7 +176,7 @@ def generate(
         with torch.autocast(
             device_type=device.type, enabled=bf16, dtype=torch.bfloat16
         ):
-            logits = model(x, features, positions, last_only=True)[0, -1]
+            logits = model(x, features, positions, last_only=True, mode=mode)[0, -1]
         token = sample(logits, temperature, top_k, rng)
         if token == BOS:
             break
@@ -195,7 +195,9 @@ def main():
     parser.add_argument("--revision", help="Optional Hub revision or commit SHA")
     parser.add_argument("--prompt", required=True)
     parser.add_argument(
-        "--mode", choices=["next", "key", "shuffled", "off", "mean"], default="next"
+        "--mode",
+        choices=["next", "key", "shuffled", "off", "mean", "no_fast", "no_expert"],
+        default="next",
     )
     parser.add_argument("--temperature", type=float, default=0.8, help="0 for greedy")
     parser.add_argument(

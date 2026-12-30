@@ -15,6 +15,8 @@ IMAGE = "nvcr.io/nvidia/pytorch:25.06-py3"
 FILES = [
     "train.py",
     "network.py",
+    "expert_memory.py",
+    "fast_memory.py",
     "fast_loss.py",
     "bank.py",
     "publish.py",
@@ -40,7 +42,14 @@ local = os.path.abspath("deps")
 subprocess.run([sys.executable,"-m","pip","install","--disable-pip-version-check",
                 "--no-input","-q","--target",local,"-r","requirements.txt"],check=True,env=setup)
 os.environ["PYTHONPATH"] = local + os.pathsep + os.environ.get("PYTHONPATH","")
-os.execv(sys.executable,[sys.executable,"-u","train.py",*sys.argv[1:]])
+if sys.argv[1:] == ["--check-e"]:
+    for opt in ("--model-e", "--layer2"):
+        print("Full-dimension setup test",opt,flush=True)
+        os.environ["DUAL_START"] = str(time.time())
+        subprocess.run([sys.executable,"-u","train.py","--arm","token",opt,"--steps","26",
+                        "--val-tokens","131072","--out","temporary"],check=True)
+else:
+    os.execv(sys.executable,[sys.executable,"-u","train.py",*sys.argv[1:]])
 """
 
 
@@ -86,7 +95,11 @@ def main():
         "--submit", action="store_true", help="Submit one paid job, otherwise dry run"
     )
     p.add_argument("--no-compile", action="store_true")
+    p.add_argument("--layer2", action="store_true")
+    p.add_argument("--model-e", action="store_true")
     args = p.parse_args()
+    if (args.layer2 or args.model_e) and args.arm != "token":
+        p.error("--layer2 and --model-e require --arm token")
     no_sentence = args.arm in ("plain", "token")
     if args.learned and (no_sentence or args.strategy != "mean" or not args.bank_repo):
         p.error(
@@ -129,6 +142,10 @@ def main():
     ]
     if args.no_compile:
         cmd += ["--no-compile"]
+    if args.model_e:
+        cmd += ["--model-e"]
+    elif args.layer2:
+        cmd += ["--layer2"]
     if args.learned:
         cmd += ["--learned"]
     if args.reference_bucket:
@@ -150,7 +167,7 @@ def main():
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     }
     print(
-        f"{args.arm} ({'learned' if args.learned else args.strategy if not no_sentence else 'none'}) -> {args.repo}, one H200, {args.seconds - reserve}s cutoff, {timeout}s timeout, SHA256 {digest}",
+        f"{args.arm} ({'E' if args.model_e else 'layer2' if args.layer2 else 'learned' if args.learned else args.strategy if not no_sentence else 'none'}) -> {args.repo}, one H200, {args.seconds - reserve}s cutoff, {timeout}s timeout, SHA256 {digest}",
         flush=True,
     )
     if not args.submit:
@@ -194,6 +211,8 @@ def main():
         if no_sentence
         else ("learned" if args.learned else args.strategy) + "-" + args.arm
     )
+    if args.model_e or args.layer2:
+        title += "-e" if args.model_e else "-l2"
     if any(
         (getattr(job, "labels", {}) or {}).get("name") == title
         for job in api.list_jobs(status=["RUNNING", "SCHEDULING"])

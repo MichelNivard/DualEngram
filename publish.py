@@ -33,6 +33,8 @@ _STEP = {
     "tokens_s",
     "grad_norm",
     "lr_fraction",
+    "expert_used",
+    "peak_gb",
 }
 _STATS = {
     "dense",
@@ -47,6 +49,12 @@ _STATS = {
     "slot_lr",
     "adam_lr",
     "muon_lr",
+    "token_layer",
+    "layer_e",
+    "expert_table",
+    "fast_slots",
+    "fast_chunk",
+    "expert_lr",
 }
 _BANK = {
     "rows",
@@ -102,6 +110,9 @@ def _metrics(metrics, arm):
     for name in ("data_revision", "encoder_revision"):
         if re.fullmatch(r"[a-f0-9]{40}", stats.get(name) or ""):
             info["stats"][name] = stats[name]
+    for name in ("validation_sha256", "first_batch_sha256", "source_sha256"):
+        if re.fullmatch(r"[a-f0-9]{64}", stats.get(name) or ""):
+            info["stats"][name] = stats[name]
     if re.fullmatch(
         r"[0-9]+(\.[0-9]+){1,3}(\+(cpu|cu[0-9]+|rocm[0-9.]+))?",
         stats.get("torch") or "",
@@ -110,9 +121,15 @@ def _metrics(metrics, arm):
     info["evaluations"] = []
     for row in metrics.get("evaluations", []):
         entry = _numbers(row, _EVAL)
-        if row.get("mode") in ("next", "off", "shuffled", "key", "mean") or (
-            arm == "plain" and row.get("mode") == "plain"
-        ):
+        if row.get("mode") in (
+            "next",
+            "off",
+            "shuffled",
+            "key",
+            "mean",
+            "no_fast",
+            "no_expert",
+        ) or (arm == "plain" and row.get("mode") == "plain"):
             entry["mode"] = row["mode"]
         info["evaluations"].append(entry)
     info["history"] = [_numbers(row, _STEP) for row in metrics.get("history", [])]
@@ -304,6 +321,22 @@ class Publisher:
                     "throughout training and generation. Evaluation mode `off` leaves the token table active."
                 )
                 extra = " --mode off"
+                if cfg["token_layer"] == 2:
+                    title = "Token memory at layer 2"
+                    description += "\nThe gate reads the contextual states after block 1, just before block 2."
+                    extra = ""
+                if cfg["layer_e"]:
+                    title = "Model E with token memory at layer 2"
+                    description += (
+                        f"\nBlocks 4 and 8 read a shared table of {cfg['expert_side'] ** 2:,} one-neuron "
+                        "experts through independent product-key routers. Each reads eight rows per token. "
+                        f"Before block 7, a fast-weight memory with {cfg['fast_side'] ** 2:,} slots "
+                        f"updates after each {cfg['fast_chunk']}-token chunk. Its writes are local to the "
+                        "current window and reset at document boundaries. Both memories learn from "
+                        "FineWeb-Edu with no external knowledge bank.\n\n"
+                        "Use `next` for the full model, `no_fast` or `no_expert` to skip one branch "
+                        "and `off` to skip both while keeping token memory active."
+                    )
             return f"""---
 language:
 - en
@@ -316,7 +349,7 @@ tags:
 
 # DualEngram · {title}
 
-{phase} research checkpoint{progress}. This baseline learns next-token prediction
+{phase} research checkpoint{progress}. This model learns next-token prediction
 on [FineWeb-Edu sample-10BT](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu).
 It uses {cfg["depth"]} Transformer blocks, width {cfg["width"]}, a {cfg["context"]}-token
 context and GPT-2 tokenization. {description}
@@ -465,6 +498,8 @@ tuning and can repeat training text, reproduce biases or invent facts.
             for name, tensor in model.state_dict().items()
         }
         stats = _metrics(metrics, self.arm)
+        if self.config["token_layer"] == 2:
+            stats["final"] = bool(final)
         if final:
             self._closed = True
             self._pool.shutdown(wait=True)
