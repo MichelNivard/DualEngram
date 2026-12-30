@@ -6,9 +6,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import bank as module
 import torch
 import torch.nn.functional as F
+
+import bank as module
 from bank import SentenceBank
 
 
@@ -29,6 +30,9 @@ class BankTests(unittest.TestCase):
         self.assertTrue(torch.equal(b.starts, b.lengths.cumsum(0) - b.lengths))
         self.assertEqual(b.keys.dtype, torch.float16)
         self.assertEqual(b.values.dtype, torch.float16)
+        self.assertEqual(b.counts.dtype, torch.int32)
+        self.assertTrue(b.counts.eq(1).all())
+        self.assertEqual(b.stats()["transitions"], len(b))
         # Reordering must preserve each aligned pair.
         reorder = (b.keys.float() @ F.normalize(self.x).T).argmax(1)
         self.assertEqual(len(torch.unique(reorder)), len(self.x))
@@ -67,6 +71,80 @@ class BankTests(unittest.TestCase):
         self.assertTrue((b.lookup(q, mode="off") == 0).all())
         for mode in ("next", "off", "shuffled", "key"):
             self.assertTrue((b.lookup(q, mode=mode)[-1] == 0).all())
+
+    def test_precomputed_mean(self):
+        b = self.bank
+        means = torch.stack(
+            [b.values[s : s + n].float().mean(0) for s, n in zip(b.starts, b.lengths)]
+        )
+        torch.testing.assert_close(b.page_values, means.half(), atol=2e-4, rtol=1e-3)
+        vec = self.x[:12]
+        page = (F.normalize(vec) @ b.centers.float().T).argmax(1)
+        with patch.object(b, "_scores", side_effect=AssertionError("fine scan")):
+            out = b.lookup(vec, mode="mean", probes=1)
+        torch.testing.assert_close(out, b.page_values[page].float() - b.value_mean)
+
+    def test_paired_means(self):
+        x = self.x[:7].clone()
+        y = F.normalize(self.y[:7]) * torch.arange(7)[:, None] / 8
+        x[3].zero_()  # empty input slot
+        support = torch.tensor([1, 200, 8, 0, 3, 10, 999_999_778], dtype=torch.int32)
+        batches = [
+            (k.numpy(), v.numpy(), c.numpy())
+            for k, v, c in zip(x.split(4), y.split(4), support.split(4))
+        ]
+        b = SentenceBank.from_means(batches, slots=7, device="cpu", page_size=3)
+        stats = b.stats()
+        self.assertEqual(stats["transitions"], 1_000_000_000)
+        self.assertEqual(stats["nonempty"], 6)
+        self.assertEqual(stats["support_min"], 1)
+        self.assertEqual(stats["support_median"], 9)
+        self.assertEqual(stats["support_max"], 999_999_778)
+        order = (b.keys.float() @ F.normalize(x).T).argmax(1)
+        self.assertEqual(set(order.tolist()), {0, 1, 2, 4, 5, 6})
+        torch.testing.assert_close(b.keys, F.normalize(x).half()[order])
+        torch.testing.assert_close(b.counts, support[order])
+        # A zero successor mean is legitimate. Nonzero means keep their norm.
+        torch.testing.assert_close(b.values, y.half()[order])
+        expected = (y.half().double() * support[:, None]).sum(0) / support.sum()
+        torch.testing.assert_close(b.value_mean, expected.float())
+        for start, n, page in zip(b.starts, b.lengths, b.page_values):
+            ids = order[start : start + n]
+            expected = (y.half().double()[ids] * support[ids, None]).sum(0) / support[ids].sum()
+            torch.testing.assert_close(page, expected.half(), atol=2e-4, rtol=1e-3)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "means.pt"
+            b.save(path)
+            saved = SentenceBank.load(path).to("cpu")
+        for name in b._fields:
+            torch.testing.assert_close(getattr(b, name), getattr(saved, name))
+        self.assertEqual(b.stats(), saved.stats())
+
+    def test_legacy_bank(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy.pt"
+            self.bank.save(path)
+            old = torch.load(path, weights_only=True)
+            del old["tensors"]["counts"]
+            for field in ("counts", "page_values"):
+                old["tensors"].pop(field, None)
+                torch.save(old, path)
+                loaded = SentenceBank.load(path)
+                self.assertEqual(loaded.stats(), self.bank.stats())
+                torch.testing.assert_close(loaded.page_values, self.bank.page_values)
+
+    def test_invalid_support(self):
+        for count in (
+            torch.tensor([0]),
+            torch.tensor([-1]),
+            torch.tensor([1.5]),
+            torch.tensor([2**31]),
+            torch.tensor([[2]]),
+        ):
+            with self.assertRaises(ValueError):
+                SentenceBank.from_means([(self.x[:1], self.y[:1], count)], slots=1, device="cpu")
+        with self.assertRaises(ValueError):
+            SentenceBank.from_means([(self.x[:1] * 0, self.y[:1], [1])], slots=1, device="cpu")
 
     def test_row_limit_and_repeated_keys(self):
         # Even with identical addresses no input row is overwritten or lost.

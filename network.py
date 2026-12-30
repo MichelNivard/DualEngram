@@ -204,7 +204,8 @@ class Model(nn.Module):
         logits = F.linear(norm(x), self.word.weight)
         if targets is None:
             return logits
-        return F.cross_entropy(logits.flatten(0, 1), targets.reshape(-1).long(), ignore_index=-100)
+        from fast_loss import training_loss
+        return training_loss(logits.flatten(0, 1), targets.reshape(-1).long())
 
 
 def orthogonalize(matrices, steps):

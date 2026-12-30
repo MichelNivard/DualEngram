@@ -12,7 +12,15 @@ from pathlib import Path
 from huggingface_hub import HfApi, get_token
 
 IMAGE = "nvcr.io/nvidia/pytorch:25.06-py3"
-FILES = ["train.py", "network.py", "bank.py", "publish.py", "corpus.py", "requirements.txt"]
+FILES = [
+    "train.py",
+    "network.py",
+    "fast_loss.py",
+    "bank.py",
+    "publish.py",
+    "corpus.py",
+    "requirements.txt",
+]
 ROOT = Path(__file__).resolve().parent
 BOOT = """
 import os, base64, hashlib, io, subprocess, sys, tempfile, time, zipfile
@@ -26,17 +34,21 @@ with zipfile.ZipFile(io.BytesIO(raw)) as archive:
 print("Installing DualEngram dependencies",flush=True)
 setup = dict(os.environ)
 setup.pop("HF_TOKEN",None)
+setup.pop("PIP_CONSTRAINT", None)
+setup["PIP_CONFIG_FILE"] = os.devnull
+local = os.path.abspath("deps")
 subprocess.run([sys.executable,"-m","pip","install","--disable-pip-version-check",
-                "--no-input","-q","-r","requirements.txt"],check=True,env=setup)
+                "--no-input","-q","--target",local,"-r","requirements.txt"],check=True,env=setup)
+os.environ["PYTHONPATH"] = local + os.pathsep + os.environ.get("PYTHONPATH","")
 os.execv(sys.executable,[sys.executable,"-u","train.py",*sys.argv[1:]])
 """
 
 
-def package():
+def package(files=FILES):
     # Use an explicit allowlist to keep inputs, outputs and credentials out.
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
-        for name in FILES:
+        for name in files:
             z = zipfile.ZipInfo(name)
             z.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(z, (ROOT / name).read_bytes())
@@ -48,12 +60,21 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--arm", choices=["sentence", "both"], required=True)
     p.add_argument(
-        "--repo", required=True, help="Existing public model repository under your HF account"
+        "--repo",
+        required=True,
+        help="Existing public model repository under your HF account",
     )
-    p.add_argument("--bank-repo", help="Pin and reuse bank.pt from this public model")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument(
+        "--bank-repo", help="Pin and reuse bank.pt from this public model"
+    )
+    group.add_argument("--reference-bucket", help="Read a shared merged reference")
+    p.add_argument("--strategy", choices=["mean", "sampled"], default="mean")
     p.add_argument("--seconds", type=int, default=7200)
     p.add_argument("--revision", help="Git SHA corresponding to the checkout")
-    p.add_argument("--submit", action="store_true", help="Submit one paid job, otherwise dry run")
+    p.add_argument(
+        "--submit", action="store_true", help="Submit one paid job, otherwise dry run"
+    )
     p.add_argument("--no-compile", action="store_true")
     args = p.parse_args()
     if not 600 <= args.seconds <= 7200:
@@ -61,7 +82,9 @@ def main():
     code, digest = package()
     revision = (
         args.revision
-        or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        or subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+        ).strip()
     )
     if not re.fullmatch(r"[a-f0-9]{40}", revision):
         p.error("Provide the Git commit SHA")
@@ -72,6 +95,8 @@ def main():
         BOOT,
         "--arm",
         args.arm,
+        "--strategy",
+        args.strategy,
         "--repo",
         args.repo,
         "--seconds",
@@ -81,6 +106,10 @@ def main():
     ]
     if args.no_compile:
         cmd += ["--no-compile"]
+    if args.reference_bucket:
+        cmd += ["--reference-bucket", args.reference_bucket]
+    if not (args.reference_bucket or args.bank_repo) and args.strategy == "sampled":
+        p.error("Sampled mode needs a reference bucket or a shared bank")
     env = {
         "DUAL_SOURCE": code,
         "DUAL_DIGEST": digest,
@@ -96,7 +125,8 @@ def main():
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     }
     print(
-        f"{args.arm} -> {args.repo}, one H200, {args.seconds}s timeout, SHA256 {digest}", flush=True
+        f"{args.arm} ({args.strategy}) -> {args.repo}, one H200, {args.seconds}s timeout, SHA256 {digest}",
+        flush=True,
     )
     if not args.submit:
         print("Dry run only. Add --submit to start billed compute.")
@@ -109,17 +139,26 @@ def main():
     dest = api.model_info(args.repo)
     if dest.private or not dest.id.startswith(user + "/") or dest.id != args.repo:
         p.error("Expected your own public destination")
-    if any(f.rfilename in ("model.safetensors", "metrics.json", "bank.pt") for f in dest.siblings):
+    if any(
+        f.rfilename in ("model.safetensors", "metrics.json", "bank.pt")
+        for f in dest.siblings
+    ):
         p.error("Use a fresh destination to avoid overwriting a previous run")
     if args.bank_repo:
         bank = api.model_info(args.bank_repo)
         if bank.private or not any(f.rfilename == "bank.pt" for f in bank.siblings):
             p.error("Bank unavailable")
+        if args.arm == "both" and not any(f.rfilename == "metrics.json" for f in bank.siblings):
+            p.error("Wait for the first bank metrics before starting the matched run")
         cmd.extend(["--bank-repo", bank.id, "--bank-revision", bank.sha])
+    if args.reference_bucket:
+        members = {f.path for f in api.list_bucket_tree(args.reference_bucket)}
+        if not {"summary.json", "merged.safetensors"}.issubset(members):
+            p.error("Reference merge is incomplete")
     price = next(h for h in api.list_jobs_hardware() if h.name == "h200")
     if price.unit_label != "minute" or price.unit_cost_micro_usd * 60 > 5_000_000:
         p.error("H200 pricing changed, expected at most $5 per hour")
-    title = "dualengram-100m-" + args.arm
+    title = "dualengram-100m-" + args.strategy + "-" + args.arm
     if any(
         (getattr(job, "labels", {}) or {}).get("name") == title
         for job in api.list_jobs(status=["RUNNING", "SCHEDULING"])

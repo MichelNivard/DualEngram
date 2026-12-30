@@ -3,5 +3,6 @@ numpy>=1.26,<3
 pyarrow>=16
 huggingface_hub==2.8.0
 model2vec==0.13.0
-safetensors>=0.5
+safetensors>=0.6
 tiktoken==0.14.0
+threadpoolctl>=3.2

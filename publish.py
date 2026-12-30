@@ -25,7 +25,15 @@ from safetensors.torch import save_file
 
 _WEIGHTS = ("model.safetensors", "config.json", "metrics.json", "README.md")
 _FILES = {*_WEIGHTS, "bank.pt"}
-_STEP = {"step", "tokens", "elapsed_s", "train_nll", "tokens_s", "grad_norm", "lr_fraction"}
+_STEP = {
+    "step",
+    "tokens",
+    "elapsed_s",
+    "train_nll",
+    "tokens_s",
+    "grad_norm",
+    "lr_fraction",
+}
 _STATS = {
     "dense",
     "token_table",
@@ -38,8 +46,29 @@ _STATS = {
     "adam_lr",
     "muon_lr",
 }
-_BANK = {"rows", "dim", "pages", "page_size", "bytes"}
-_EVAL = {"step", "tokens", "elapsed_s", "n", "nll", "ppl", "accuracy", "starts", "first_nll"}
+_BANK = {
+    "rows",
+    "dim",
+    "pages",
+    "page_size",
+    "bytes",
+    "transitions",
+    "nonempty",
+    "support_min",
+    "support_median",
+    "support_max",
+}
+_EVAL = {
+    "step",
+    "tokens",
+    "elapsed_s",
+    "n",
+    "nll",
+    "ppl",
+    "accuracy",
+    "starts",
+    "first_nll",
+}
 
 
 def _numbers(record, names):
@@ -63,17 +92,23 @@ def _metrics(metrics, arm):
     info["stats"] = _numbers(stats, _STATS)
     if "bank" in stats:
         info["stats"]["bank"] = _numbers(stats["bank"], _BANK)
+        bank = stats["bank"]
+        if bank.get("strategy") in ("mean", "sampled"):
+            info["stats"]["bank"]["strategy"] = bank["strategy"]
+        if re.fullmatch(r"[a-f0-9]{64}", bank.get("fingerprint") or ""):
+            info["stats"]["bank"]["fingerprint"] = bank["fingerprint"]
     for name in ("data_revision", "encoder_revision"):
         if re.fullmatch(r"[a-f0-9]{40}", stats.get(name) or ""):
             info["stats"][name] = stats[name]
     if re.fullmatch(
-        r"[0-9]+(\.[0-9]+){1,3}(\+(cpu|cu[0-9]+|rocm[0-9.]+))?", stats.get("torch") or ""
+        r"[0-9]+(\.[0-9]+){1,3}(\+(cpu|cu[0-9]+|rocm[0-9.]+))?",
+        stats.get("torch") or "",
     ):
         info["stats"]["torch"] = stats["torch"]
     info["evaluations"] = []
     for row in metrics.get("evaluations", []):
         entry = _numbers(row, _EVAL)
-        if row.get("mode") in ("next", "off", "shuffled", "key"):
+        if row.get("mode") in ("next", "off", "shuffled", "key", "mean"):
             entry["mode"] = row["mode"]
         info["evaluations"].append(entry)
     info["history"] = [_numbers(row, _STEP) for row in metrics.get("history", [])]
@@ -82,7 +117,8 @@ def _metrics(metrics, arm):
 
 def _write_json(path, data):
     path.write_text(
-        json.dumps(data, sort_keys=True, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        json.dumps(data, sort_keys=True, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
     )
 
 
@@ -95,7 +131,9 @@ def _retry(operation):
             return operation()
         except Exception:  # noqa: BLE001 - handle different Hub transports without leaking messages
             continue
-    raise RuntimeError("Hugging Face model publication failed after three attempts.") from None
+    raise RuntimeError(
+        "Hugging Face model publication failed after three attempts."
+    ) from None
 
 
 def _validate_bank(path, dim):
@@ -124,20 +162,33 @@ class Publisher:
     """Publish to the main branch of an existing public Hub model, or disk only."""
 
     def __init__(
-        self, repo: str | None, out: Path, arm: str, cfg: Config, bank_path: Path, revision: str
+        self,
+        repo: str | None,
+        out: Path,
+        arm: str,
+        cfg: Config,
+        bank_path: Path,
+        revision: str,
     ):
-        if arm not in {"sentence", "both"} or not cfg.sentence or cfg.token != (arm == "both"):
+        if (
+            arm not in {"sentence", "both"}
+            or not cfg.sentence
+            or cfg.token != (arm == "both")
+        ):
             raise ValueError("Arm and model memory switches differ")
         self.config = asdict(cfg)
         if not all(type(v) in (int, bool) for v in self.config.values()):
             raise ValueError("Expected numeric model configuration")
         if repo is not None and (
-            not re.fullmatch(r"[\w.-]+/[\w.-]+", repo, re.ASCII) or "hf_" in repo.lower()
+            not re.fullmatch(r"[\w.-]+/[\w.-]+", repo, re.ASCII)
+            or "hf_" in repo.lower()
         ):
             raise ValueError("An owner/model ID is required")
         self.repo = repo
         self.arm = arm
-        self.revision = revision if re.fullmatch(r"[a-f0-9]{7,64}", revision or "") else "main"
+        self.revision = (
+            revision if re.fullmatch(r"[a-f0-9]{7,64}", revision or "") else "main"
+        )
         self.out = Path(out)
         self.out.mkdir(parents=True, exist_ok=True)
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="publish")
@@ -201,6 +252,23 @@ class Publisher:
             else "The token memory is disabled in this arm."
         )
         phase = "Final" if final else "Intermediate"
+        bank = stats.get("stats", {}).get("bank", {})
+        strategy = bank.get("strategy")
+        kind = {"mean": "Mean pairs", "sampled": "Sampled pairs"}.get(
+            strategy, "Individual pairs"
+        )
+        details = ""
+        if strategy in ("mean", "sampled"):
+            details = (
+                f"The reference corpus contains {bank['transitions']:,} within-document transitions "
+                "from the FineWeb-Edu 350BT sample. Product quantization groups the completed "
+                "sentences into up to 2,500,000 cells. "
+                + (
+                    "Each occupied cell stores the normalized mean address and the mean of the next-sentence embeddings."
+                    if strategy == "mean"
+                    else "Each occupied cell stores a uniformly sampled address with its own observed successor."
+                )
+            )
         step = stats.get("step")
         tokens = stats.get("tokens")
         progress = (
@@ -219,14 +287,14 @@ tags:
 - retrieval
 ---
 
-# DualEngram · {title}
+# DualEngram · {title} · {kind}
 
 {phase} research checkpoint{progress}. This small autoregressive model is trained
 for next-token prediction on [FineWeb-Edu sample-10BT](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu).
 It has {cfg["depth"]} Transformer blocks, width {cfg["width"]}, a {cfg["context"]}-token
 context and GPT-2 tokenization. {token}
 
-The frozen bank holds {self.rows:,} pairs from a separate document split.
+The frozen bank holds {self.rows:,} pairs from a separate document split. {details}
 [Model2Vec Potion](https://huggingface.co/minishlab/potion-base-8M) encodes
 a completed sentence as the address and its successor in the same reference
 document as the value. The model retrieves an approximate nearest-neighbor
@@ -263,7 +331,9 @@ tuning and can repeat training text, reproduce biases or invent facts.
             _write_json(stage / "metrics.json", stats)
             if params is not None:
                 _write_json(stage / "config.json", self.config)
-                (stage / "README.md").write_text(self._card(stats, final), encoding="utf-8")
+                (stage / "README.md").write_text(
+                    self._card(stats, final), encoding="utf-8"
+                )
                 save_file(params, stage / "model.safetensors")
                 params.clear()
             for name in files:
@@ -287,7 +357,9 @@ tuning and can repeat training text, reproduce biases or invent facts.
             try:
                 self._pending.result()
             except Exception:  # noqa: BLE001 - periodic failures must not stop training
-                warnings.warn("Background publication failed. The next snapshot will retry.")
+                warnings.warn(
+                    "Background publication failed. The next snapshot will retry."
+                )
             self._pending = None
         return True
 
@@ -295,7 +367,9 @@ tuning and can repeat training text, reproduce biases or invent facts.
         """Asynchronously publish numeric aggregates only. Return False if busy."""
         if not self._ready():
             return False
-        self._pending = self._pool.submit(self._write, None, _metrics(metrics, self.arm), False)
+        self._pending = self._pool.submit(
+            self._write, None, _metrics(metrics, self.arm), False
+        )
         return True
 
     @torch.no_grad()
@@ -305,7 +379,9 @@ tuning and can repeat training text, reproduce biases or invent facts.
             return False
         # CPU models must also copy. A detached view would change during training.
         params = {
-            name: tensor.detach().to(device="cpu", copy=True, memory_format=torch.contiguous_format)
+            name: tensor.detach().to(
+                device="cpu", copy=True, memory_format=torch.contiguous_format
+            )
             for name, tensor in model.state_dict().items()
         }
         stats = _metrics(metrics, self.arm)

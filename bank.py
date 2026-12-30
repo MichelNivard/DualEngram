@@ -2,8 +2,8 @@
 
 Spherical k-means groups *keys*. Overfull lists are split into bounded pages
 along a random direction, then every page gets its own normalized centroid.
-Only routing is approximate: selected pages retain all their original pairs,
-and are reranked by individual cosine scores. A query visits at most
+Pages retain either individual transitions or pre-aggregated means with their
+support counts. The fine lookup reranks individual rows by cosine, visiting at most
 probes * page_size rows. Values never enter the index construction.
 Set SENTENCE_BANK_TORCH=1 to force PyTorch even when Triton is installed.
 """
@@ -116,11 +116,38 @@ def _torch_scores(q, keys, starts, lengths, page_size):
 class SentenceBank:
     """Immutable pairs and routing tensors. Keep separate from model/optimizer."""
 
-    _fields = ("keys", "values", "centers", "starts", "lengths", "key_mean", "value_mean")
+    _fields = (
+        "keys",
+        "values",
+        "counts",
+        "centers",
+        "starts",
+        "lengths",
+        "key_mean",
+        "value_mean",
+        "page_values",
+    )
 
     def __init__(self, tensors, page_size, seed):
         self.page_size = page_size
         self.seed = seed
+        values, lengths = tensors["values"], tensors["lengths"]
+        if "counts" not in tensors:
+            # Legacy format-1 raw banks store exactly one pair per row.
+            tensors["counts"] = values.new_ones(len(values), dtype=torch.int32)
+        if "page_values" not in tensors or "value_mean" not in tensors:
+            # One FP32 weighted sum per routing page. Chunk the multiplication
+            # to avoid allocating a multi-gigabyte FP32 copy of the value bank.
+            counts = tensors["counts"]
+            owner = torch.repeat_interleave(lengths, output_size=len(values))
+            sums = values.new_zeros((len(lengths), values.shape[1]), dtype=torch.float32)
+            support = counts.new_zeros(len(lengths), dtype=torch.int64)
+            support.index_add_(0, owner, counts.long())
+            for rows, block, n in zip(owner.split(65536), values.split(65536), counts.split(65536)):
+                sums.index_add_(0, rows, block.float() * n[:, None])
+            tensors["page_values"] = (sums / support[:, None]).half()
+            if "value_mean" not in tensors:
+                tensors["value_mean"] = sums.sum(0) / support.sum()
         for name in self._fields:
             setattr(self, name, tensors[name])
         self.device = self.keys.device
@@ -132,8 +159,16 @@ class SentenceBank:
         return len(self.keys)
 
     def stats(self):
+        support = self.counts.sort().values
+        n = len(support)
+        median = (int(support[(n - 1) // 2]) + int(support[n // 2])) / 2
         return {
             "rows": len(self),
+            "transitions": int(support.sum(dtype=torch.int64)),
+            "nonempty": n,
+            "support_min": int(support[0]),
+            "support_median": median,
+            "support_max": int(support[-1]),
             "dim": self.dim,
             "pages": len(self.starts),
             "page_size": self.page_size,
@@ -148,13 +183,32 @@ class SentenceBank:
         Each row pairs a complete sentence with its immediate successor within
         one reference document. The caller must enforce disjoint documents.
         """
+        return cls._build(batches, slots, device, seed, page_size, iters, means=False)
+
+    @classmethod
+    @torch.no_grad()
+    def from_means(cls, batches, slots=2_500_000, device="cuda", seed=7, page_size=256, iters=5):
+        """Ingest (mean_key, mean_successor, support) blocks from a larger corpus.
+
+        Nonempty rows are indexed up to the slot limit. Normalize only the key
+        for cosine search. The magnitude of the mean successor carries
+        information about agreement among the contributing transitions.
+        """
+        return cls._build(batches, slots, device, seed, page_size, iters, means=True)
+
+    @classmethod
+    def _build(cls, batches, slots, device, seed, page_size, iters, means):
         if slots < 1 or page_size < 1 or iters < 0:
             raise ValueError("Require positive slots, page_size and nonnegative iters")
         device = torch.device(device)
         filled = 0
-        keys = values = None
+        keys = values = counts = None
         with torch.autocast(device_type=device.type, enabled=False):
-            for q, v in batches:
+            for batch in batches:
+                if means:
+                    q, v, support = batch
+                else:
+                    q, v = batch
                 q = torch.as_tensor(q, device=device, dtype=torch.float32)
                 v = torch.as_tensor(v, device=device, dtype=torch.float32)
                 if q.ndim != 2 or v.shape != q.shape or not q.shape[1]:
@@ -162,15 +216,33 @@ class SentenceBank:
                 if keys is None:
                     keys = torch.empty(slots, q.shape[1], dtype=torch.float16, device=device)
                     values = torch.empty_like(keys)
+                    counts = torch.ones(slots, dtype=torch.int32, device=device)
                 if keys.shape[1] != q.shape[1]:
                     raise ValueError("Embedding dimension changed across reference batches")
                 if not (torch.isfinite(q).all() & torch.isfinite(v).all()):
                     raise ValueError("Nonfinite reference embeddings")
-                valid = (q.norm(dim=1) > 0) & (v.norm(dim=1) > 0)
+                if means:
+                    support = torch.as_tensor(support, device=device)
+                    if support.shape != (len(q),) or support.dtype not in (
+                        torch.int32,
+                        torch.int64,
+                    ):
+                        raise ValueError("Support must be an integer vector of length N")
+                    if ((support < 0) | (support > torch.iinfo(torch.int32).max)).any():
+                        raise ValueError("Support must fit in a nonnegative int32")
+                    valid = support > 0
+                    if (valid & (q.norm(dim=1) == 0)).any():
+                        raise ValueError("A nonempty address must have a nonzero key")
+                else:
+                    valid = (q.norm(dim=1) > 0) & (v.norm(dim=1) > 0)
                 index = torch.where(valid)[0][: slots - filled]
                 end = filled + len(index)
                 keys[filled:end] = F.normalize(q[index], dim=1)
-                values[filled:end] = F.normalize(v[index], dim=1)
+                if means:
+                    values[filled:end] = v[index]
+                    counts[filled:end] = support[index]
+                else:
+                    values[filled:end] = F.normalize(v[index], dim=1)
                 filled = end
                 if filled == slots:
                     break
@@ -181,12 +253,14 @@ class SentenceBank:
             state = {
                 "keys": keys[order],
                 "values": values[order],
+                "counts": counts[order],
                 "centers": centers,
                 "starts": starts,
                 "lengths": lengths,
                 "key_mean": keys.mean(0, dtype=torch.float32),
-                "value_mean": values.mean(0, dtype=torch.float32),
             }
+            if not means:
+                state["value_mean"] = values.mean(0, dtype=torch.float32)
             return cls(state, min(page_size, filled), seed)
 
     def save(self, path):
@@ -251,7 +325,11 @@ class SentenceBank:
         present = q.norm(dim=1, keepdim=True) > 0
         dtype = torch.float16 if self.keys.is_cuda else torch.float32
         q = F.normalize(q, dim=1).to(dtype).contiguous()
-        pages = (q @ self.centers.to(dtype).T).topk(probes, dim=1, sorted=False).indices
+        page_scores, pages = (q @ self.centers.to(dtype).T).topk(probes, dim=1, sorted=False)
+        if mode == "mean":
+            weights = (page_scores.float() / temperature).softmax(dim=1)
+            mixed = (weights.unsqueeze(-1) * self.page_values[pages].float()).sum(dim=1)
+            return torch.where(present, mixed - self.value_mean, 0.0)
         starts, lengths = self.starts[pages], self.lengths[pages]
         scores = self._scores(q, starts, lengths)
         sims, where = scores.topk(min(k, scores.size(1)), dim=1, sorted=False)
@@ -279,7 +357,7 @@ class SentenceBank:
         """
         if k < 1 or probes < 1 or not 0 < temperature < math.inf:
             raise ValueError("Invalid top-k, number of probes or temperature")
-        if mode not in ("next", "key", "shuffled", "off"):
+        if mode not in ("next", "mean", "key", "shuffled", "off"):
             raise ValueError(f"Unknown memory mode {mode!r}")
         q = torch.as_tensor(q, dtype=torch.float32, device=self.device)
         if q.ndim != 2 or q.shape[1] != self.dim:

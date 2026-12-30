@@ -1,41 +1,49 @@
 # DualEngram 100M
 
-Do embeddings of *what came next* help a small language model? These two decoder-only Transformers share a frozen sentence bank and a 101M-parameter trunk. The second model also learns a large token Engram. Both predict the next GPT-2 token on [FineWeb-Edu sample-10BT](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu).
+Does a small language model benefit more from the **average continuation** of similar sentences or from **one actual continuation** per cluster? We cross this choice with a second factor, a trainable memory of local token sequences. All four models share a 101M-parameter decoder architecture, starting seed, text order and held-out examples.
 
-[Hugging Face collection](https://huggingface.co/collections/MichelNivard/dualengram-100m) · [Sentence](https://huggingface.co/MichelNivard/DualEngram-100M-Sentence) · [Both](https://huggingface.co/MichelNivard/DualEngram-100M-Both)
+[Hugging Face collection](https://huggingface.co/collections/MichelNivard/dualengram-100m) · [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) · [Sentence encoder](https://huggingface.co/minishlab/potion-base-8M)
 
-| Component | Sentence | Both |
-| --- | ---: | ---: |
-| Dense trainable parameters | 101,016,257 | 101,197,186 |
-| Frozen sentence transitions | 2,500,000 | 2,500,000 |
-| FP16 sentence pairs, excluding index | 2.56 GB | 2.56 GB |
-| Learned token table, BF16 | — | 2.68 GB |
-| Context | 1,024 | 1,024 |
+| Frozen sentence memory | Sentence only | Sentence and token memory |
+| --- | --- | --- |
+| Mean key and mean successor per cluster | [Sentence](https://huggingface.co/MichelNivard/DualEngram-100M-Sentence) | [Both](https://huggingface.co/MichelNivard/DualEngram-100M-Both) |
+| One real sentence and its successor per cluster | [Sentence-Sampled](https://huggingface.co/MichelNivard/DualEngram-100M-Sentence-Sampled) | [Both-Sampled](https://huggingface.co/MichelNivard/DualEngram-100M-Both-Sampled) |
 
-The numbers in the table are architectural sizes. Check the model cards and metrics for completed training steps. The Hub repositories receive their banks first, interim inference checkpoints during training and final weights after evaluation.
+## The billion-transition experiment
 
-## Memory and learning
+1. Hash exact document text with a fixed seed. Reserve 30% for memory, 69% for language modeling and 1% for testing. Use the same rule across the 350BT reference sample and the 10BT language modeling sample so repeated documents stay on one side. Near-duplicates can still cross splits.
+2. Extract adjacent sentences within a document. The reference parser closes a sentence at a run of periods, question marks or exclamation points. Encode both sides with frozen Model2Vec Potion-base-8M, a fast pool of subword vectors yielding 256-dimensional unit embeddings. It loses word order. Discard pairs containing a zero embedding.
+3. Fit a shared product quantizer on 400,000 reference keys from a reserved file. Apply PCA with partial whitening and distribute axes across four subspaces. Fit spherical k-means with mild occupancy balancing in each. The four assignments select one of **50 × 50 × 50 × 20 = 2,500,000** cells. This approximates a large clustering and makes assigning a billion sentences practical. Only the current sentence determines cell membership.
+4. Split the remaining files across 16 workers. Each processes exactly 62,500,000 valid transitions. Accumulate FP32 key and successor sums and exact counts. Store partial means in FP16. Merge by count and normalize the final mean key for cosine search. Keep the mean successor magnitude. The reference corpus need not fit in memory.
+5. In parallel give every pair an independent 64-bit random priority and retain the largest in each cell. The winning key and its original successor stay together. This gives one uniformly sampled real pair per occupied cell, including rare cells. Use the identical occupied cells in the two banks. The target averages 400 transitions per possible address, with variable support. Empty cells receive no rows.
 
-- Within each reference document, store the normalized [Potion](https://huggingface.co/minishlab/potion-base-8M) vector of each completed sentence as a key and the vector of its immediate successor as its value. This encoder pools subword vectors into 256 dimensions and loses word order.
-- Use spherical k-means to group similar addresses into pages of at most 256 entries. At each sentence boundary, search eight pages and softmax the eight most similar keys at temperature 0.07. Center the weighted successor vector and gate it into the residual stream after block one. Pages accelerate retrieval while preserving individual successors.
-- A GPT-2 token containing a period, exclamation point or question mark ends a sentence immediately. This causal rule can split decimals and abbreviations. The read from a completed sentence first affects the logits predicting the following token. The next document resets memory.
-- The dual model also hashes observed bigrams and trigrams into separate tables with 5,242,880 rows each and 128 BF16 channels. Signed reads pass through a learned residual gate. The sparse optimizer combines duplicate rows and keeps one second moment per row. This is a lightweight hashed n-gram Engram implementation.
-- Both models use 11 blocks, width 704, 11 heads, rotary embeddings, QK normalization, squared ReLU, tied output weights and BF16 autocast. Batched Muon handles the block matrices with separate Q, K and V updates. AdamW handles embeddings and gates.
-- Exact text hashing assigns documents to memory (30%), training (69%) and evaluation (1%). Each run consumes a prefix of each split. Attention operates on fixed token windows packed with document delimiters. Neither sentence pairs nor token memory addresses cross document boundaries. Attention can see earlier documents in the same window. We do not exclude near-duplicates across splits.
+The bank contains up to 1.28 billion frozen FP16 scalar values (2.56 GB) plus counts and an index. The sampled bank keeps one pair per cell. Its support indicates how many pairs competed for the row. The mean bank summarizes every pair. In both cases each retrieved row gets a cosine-based weight. Counts also weight the global and page means.
 
-## Use a checkpoint
+## Decoder and retrieval
 
-Install an appropriate PyTorch build first. The training image is NVIDIA PyTorch 25.06. The CPU tests used PyTorch 2.16. Use a checkpoint once its repository contains `config.json`, `model.safetensors` and `bank.pt`.
+- Use 11 blocks at width 704, 11 heads, 1,024-token windows, rotary embeddings, QK normalization, squared ReLU, tied output weights and BF16 autocast. Batched Muon handles the block matrices with independent Q, K and V updates. Fused AdamW handles embeddings and gates.
+- For lookup, cluster the **stored keys** into pages of at most 256 rows with another spherical k-means index. Probe eight pages, rerank their keys by cosine and blend the best eight successors at temperature 0.07. Center this vector and gate it into the residual stream after block one. The index is separate from the product quantizer used to construct the banks.
+- A GPT-2 token containing a period, exclamation point or question mark closes a sentence immediately. This can split decimals and abbreviations. The resulting read first affects logits predicting the following token. The next document resets memory. Packed causal attention can see earlier documents in its window. Sentence memory can carry information from earlier in the same document beyond the window.
+- The dual models also use signed hashed bigram and trigram lookups with 5,242,880 rows per order and 128 BF16 channels. The input gate mixes their concatenation with the token embedding. A sparse optimizer combines duplicate indices and updates one second moment per touched row. This is a simplified n-gram Engram. Its table, including a fixed padding row, has 1,342,177,408 elements (2.68 GB). Dense trainable counts are 101,016,257 for sentence-only and 101,197,186 for dual.
+
+## Run and compare
+
+Install PyTorch for your device, then run these commands once the Hub models contain `model.safetensors`, `config.json` and `bank.pt`.
 
 ```bash
 python -m pip install -r requirements.txt
 python generate.py --model MichelNivard/DualEngram-100M-Sentence --prompt "It began to rain." --max-new-tokens 64
-python generate.py --model MichelNivard/DualEngram-100M-Both --prompt "It began to rain." --max-new-tokens 64
+python generate.py --model MichelNivard/DualEngram-100M-Both-Sampled --prompt "It began to rain." --max-new-tokens 64
+python compare.py --csv comparison.csv
 ```
 
-Set `--mode off`, `--mode shuffled` or `--mode key` to replace the successor read by zero, unrelated values or the addresses themselves. These are inference interventions with fixed weights. They measure reliance on a branch. Training a separate control answers a different question.
+All four train with `--read next`. At inference, `--mode off` zeros the sentence branch, `shuffled` permutes successor rows and `key` reads the addresses. The diagnostic `--mode mean` uses coarse page means and skips reranking. This last approximation is independent of the two bank designs. These interventions measure reliance on sentence memory with fixed weights. All four models trained with access to sentence memory.
 
-## Tests and training
+The H200 time limit includes environment setup and publication. The loop reserves six minutes for evaluation and the last upload. Training uses 131,072 tokens per step across eight microbatches. Intermediate validation uses a fixed 131,072-token prefix at step 25 and then every 100,663,296 training tokens. Final evaluation uses 1,048,576 tokens per retrieval mode, including separate losses on the first token following sentence boundaries. Compare the latest common intermediate evaluation for equal training exposure. The timed final checkpoints can have different token counts and the learning rate decays with elapsed time. Each condition uses one seed.
+
+## Reproduce training
+
+Run locally for a CPU check. The fixture still downloads the tokenizer and encoder. The real smoke test reads a small sample of FineWeb-Edu. The CPU tests use small banks.
 
 ```bash
 python -m unittest -v
@@ -43,17 +51,27 @@ python train.py --arm both --smoke --fixture --out smoke
 python train.py --arm sentence --smoke --out real-data-smoke
 ```
 
-The first smoke run uses small artificial stories with real tokenization and Potion. The second streams real FineWeb-Edu. Both use a small CPU model and local outputs. The pretrained encoder and GPT-2 tokenizer are downloaded once.
-
-For a paid run, sign in with `hf auth login`, create empty public model repositories under your own account, then review the dry runs below. Add `--submit` for one H200 job per command. Use the second command after the first bank has uploaded. It pins the reference repository commit. The launcher passes the HF token as a Jobs secret.
+For a full experiment, sign in with `hf auth login`, create a private staging bucket and four empty public model repositories. Replace `OWNER` and the names below. Commands are dry runs until you append `--submit` to each job. Wait for each stage to complete before starting the next. The fit, worker and reduction jobs use CPU Upgrade. Temporary shards require about 83 GB of staging space. Keep the codebook and final aggregate for reproducibility.
 
 ```bash
-python launch.py --arm sentence --repo OWNER/PROJECT-Sentence --seconds 7200
-python launch.py --arm both --repo OWNER/PROJECT-Both --bank-repo OWNER/PROJECT-Sentence --seconds 7200
+B=OWNER/dualengram-staging
+python prepare_jobs.py fit --bucket "$B"
+for i in {0..15}
+do
+  python prepare_jobs.py shard --bucket "$B" --index "$i"
+done
+python prepare_jobs.py merge --bucket "$B"
 ```
 
-The two-hour timeout includes setup, training and publication. The training loop reserves six minutes for evaluation and the last upload. The 131,072-token global batch uses eight microbatches. Intermediate validation uses a fixed 131,072-token prefix, with matched step counts every 100,663,296 training tokens. Final evaluation uses 1,048,576 tokens per memory mode. Timed runs can process different token totals. Use equal-step intermediate evaluations for token-matched comparisons. Checkpoints contain inference weights, not optimizer state.
+Each command below starts one billed H200 job when submitted. The dual models should reuse their matched sentence model's bank once both `bank.pt` and `metrics.json` are available. The launcher pins that model revision and passes the Hugging Face credential as a Jobs secret. Inference checkpoints omit optimizer state.
 
-## Origins
+```bash
+python launch.py --arm sentence --strategy mean --reference-bucket "$B" --repo OWNER/PROJECT-Sentence
+python launch.py --arm sentence --strategy sampled --reference-bucket "$B" --repo OWNER/PROJECT-Sentence-Sampled
+python launch.py --arm both --strategy mean --bank-repo OWNER/PROJECT-Sentence --repo OWNER/PROJECT-Both
+python launch.py --arm both --strategy sampled --bank-repo OWNER/PROJECT-Sentence-Sampled --repo OWNER/PROJECT-Both-Sampled
+```
 
-The idea of grouping sentence addresses and retrieving what followed came from Alarming-Ad8154 in [this discussion](https://www.reddit.com/r/LocalLLaMA/s/umNKUeyHLx) about [Birdshot](https://github.com/mapestree/birdshot). The architecture and optimization draw on [modded-nanogpt](https://github.com/KellerJordan/modded-nanogpt), [Muon](https://github.com/KellerJordan/Muon) and [RichPLM-Speedrun-HF](https://github.com/MichelNivard/RichPLM-Speedrun-HF). See [Model2Vec](https://github.com/MinishLab/model2vec) for the frozen encoder. The training corpus is English educational web text. These are research models for completion, with no instruction tuning.
+## Origins and scope
+
+The suggestion to cluster sentence addresses and store embeddings of what followed came from Alarming-Ad8154 in [this discussion](https://www.reddit.com/r/LocalLLaMA/s/umNKUeyHLx) about [Birdshot](https://github.com/mapestree/birdshot). The design draws on [modded-nanogpt](https://github.com/KellerJordan/modded-nanogpt), [Muon](https://github.com/KellerJordan/Muon) and [RichPLM-Speedrun-HF](https://github.com/MichelNivard/RichPLM-Speedrun-HF). See [Model2Vec](https://github.com/MinishLab/model2vec) for the frozen encoder. The training corpus is English educational web text. These are experimental base models for text completion, with no instruction tuning.

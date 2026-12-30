@@ -2,18 +2,20 @@
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import math
 import os
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
 from torch.nn import functional as F
 
 from bank import SentenceBank
-from corpus import POTION_REV, REVISION, CorpusEncoder, batches
+from corpus import EMBED_DIM, POTION_REV, REVISION, CorpusEncoder, batches
 from network import Config, Model, build_optimizers
 
 
@@ -33,21 +35,152 @@ def collect_reference(source):
         yield q, v
 
 
+class AggregateBank(SentenceBank):
+    """Keep provenance in training reports while retaining the ordinary bank format."""
+
+    def stats(self):
+        return {
+            **super().stats(),
+            "strategy": self.strategy,
+            "fingerprint": self.fingerprint,
+        }
+
+
+def load_reference(path, summary, slots, strategy, device):
+    """Read only occupied addresses, without materializing the full FP32 aggregate."""
+    from safetensors import safe_open
+
+    if not isinstance(summary, dict):
+        raise ValueError("Reference summary must be an object")
+    required = {"pairs": 1_000_000_000, "slots": slots, "dim": EMBED_DIM}
+    for key, expected in required.items():
+        if type(summary.get(key)) is not int or summary[key] != expected:
+            raise ValueError(f"Expected reference {key}={expected}")
+    occupied = summary.get("occupied")
+    if type(occupied) is not int or not 1 <= occupied <= slots:
+        raise ValueError("Invalid occupied reference count")
+    fingerprint = summary.get("fingerprint")
+    if not isinstance(fingerprint, str) or not fingerprint.strip():
+        raise ValueError("Missing reference fingerprint")
+    if summary.get("samples") is not True:
+        raise ValueError("Reference must include representative samples")
+    if strategy not in ("mean", "sampled"):
+        raise ValueError(f"Unknown reference strategy {strategy}")
+    for field, expected in (
+        ("revision", REVISION),
+        ("potion", POTION_REV),
+        ("split_seed", 91),
+    ):
+        if field in summary and summary[field] != expected:
+            raise ValueError(f"Reference {field} differs from training configuration")
+    # The fingerprint identifies the quantizer, not the merged tensors. Check
+    # the payload digest as well when provided by the preprocessing job.
+    if "sha256" in summary:
+        with open(path, "rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != summary["sha256"]:
+                raise ValueError("Reference file digest mismatch")
+    with safe_open(path, framework="numpy") as ref:
+        meta = ref.metadata() or {}
+        if (
+            meta.get("format") != "sentence-means-v1"
+            or meta.get("fingerprint") != fingerprint
+        ):
+            raise ValueError("Reference format or codebook fingerprint mismatch")
+        specs = {
+            name: ("F16", [slots, EMBED_DIM])
+            for name in ("keys", "values", "sample_keys", "sample_values")
+        }
+        specs["counts"] = ("I32", [slots])
+        if not set(specs).issubset(ref.keys()):
+            raise ValueError("Reference tensors missing")
+        tensors = {name: ref.get_slice(name) for name in specs}
+        for name, tensor in tensors.items():
+            if (tensor.get_dtype(), tensor.get_shape()) != specs[name]:
+                raise ValueError(
+                    f"Incorrect reference tensor shape or dtype for {name}"
+                )
+        counts = tensors["counts"][:]
+        if (
+            (counts < 0).any()
+            or np.count_nonzero(counts) != occupied
+            or counts.sum(dtype=np.int64) != summary["pairs"]
+        ):
+            raise ValueError("Reference support disagrees with summary")
+        prefix = "sample_" if strategy == "sampled" else ""
+        key, value = tensors[prefix + "keys"], tensors[prefix + "values"]
+
+        def slabs():
+            for i in range(0, slots, 16_384):
+                block = slice(i, min(slots, i + 16_384))
+                n = counts[block]
+                live = n > 0
+                if live.any():
+                    # Preserve the selected pair. No normalization of successor means.
+                    yield key[block][live], value[block][live], n[live]
+
+        bank = AggregateBank.from_means(slabs(), slots=occupied, device=device, seed=7)
+        if bank.device.type == "cuda":
+            torch.cuda.synchronize(bank.device)
+    if len(bank) != occupied or int(bank.counts.sum()) != summary["pairs"]:
+        raise RuntimeError("Reference rows or support lost during routing")
+    bank.strategy = strategy
+    bank.fingerprint = fingerprint
+    return bank
+
+
 def make_memory(args, source, device):
     output = args.out / "bank.pt"
+    if args.reference_bucket:
+        from huggingface_hub import HfApi
+
+        with TemporaryDirectory(dir=args.out) as folder:
+            data, meta = (
+                Path(folder) / "merged.safetensors",
+                Path(folder) / "summary.json",
+            )
+            HfApi().download_bucket_files(
+                args.reference_bucket,
+                [("merged.safetensors", data), ("summary.json", meta)],
+                raise_on_missing_files=True,
+            )
+            summary = json.loads(meta.read_text(encoding="utf-8"))
+            bank = load_reference(data, summary, args.slots, args.strategy, device)
+        bank.save(output)
+        return bank, output
     if args.bank_repo:
         from huggingface_hub import hf_hub_download
 
         local = hf_hub_download(args.bank_repo, "bank.pt", revision=args.bank_revision)
-        bank = SentenceBank.load(local, device=device)
-        if len(bank) != args.slots:
+        bank = AggregateBank.load(local, device=device)
+        if int(bank.counts.sum()) == 1_000_000_000:
+            metrics = hf_hub_download(
+                args.bank_repo, "metrics.json", revision=args.bank_revision
+            )
+            source_stats = json.loads(Path(metrics).read_text())["stats"]["bank"]
+            if source_stats["strategy"] != args.strategy or source_stats["rows"] != len(
+                bank
+            ):
+                raise ValueError("Shared bank strategy or occupancy mismatch")
+            bank.strategy = args.strategy
+            bank.fingerprint = source_stats["fingerprint"]
+            if not 0 < len(bank) <= args.slots:
+                raise ValueError("Unexpected shared aggregate bank size")
+        elif len(bank) != args.slots:
             raise ValueError("Shared bank size differs from requested row count.")
+        else:
+            bank.strategy, bank.fingerprint = "raw", ""
         return bank, Path(local)
     bank = SentenceBank.build(
-        collect_reference(source("memory")), slots=args.slots, device=device, seed=7, page_size=256
+        collect_reference(source("memory")),
+        slots=args.slots,
+        device=device,
+        seed=7,
+        page_size=256,
     )
     if len(bank) != args.slots:
-        raise ValueError(f"Only {len(bank)} valid reference pairs for {args.slots} slots")
+        raise ValueError(
+            f"Only {len(bank)} valid reference pairs for {args.slots} slots"
+        )
     bank.save(output)
     return bank, output
 
@@ -78,7 +211,7 @@ class Packed:
 def stream(source, bank, args):
     for part in source("train"):
         # Discard only the incomplete final microbatch per preprocessing block.
-        yield from Packed(part, bank, "next").chunks(args.batch, args.context)
+        yield from Packed(part, bank, args.read).chunks(args.batch, args.context)
 
 
 def validation_parts(source, args):
@@ -99,10 +232,16 @@ def evaluate(model, parts, bank, args, mode, limit):
     seen = 0
     totals = torch.zeros(4, device=bank.device, dtype=torch.float64)
     for part in parts:
-        for x, y, feat, ids, first in Packed(part, bank, mode).chunks(args.batch, args.context):
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bank.device.type == "cuda"):
+        for x, y, feat, ids, first in Packed(part, bank, mode).chunks(
+            args.batch, args.context
+        ):
+            with torch.autocast(
+                "cuda", dtype=torch.bfloat16, enabled=bank.device.type == "cuda"
+            ):
                 logits = model(x, feat, ids)
-                nll = F.cross_entropy(logits.flatten(0, 1), y.flatten(), reduction="none")
+                nll = F.cross_entropy(
+                    logits.flatten(0, 1), y.flatten(), reduction="none"
+                )
             totals += torch.stack(
                 (
                     nll.sum(),
@@ -135,8 +274,12 @@ def evaluate(model, parts, bank, args, mode, limit):
 def fraction(step, elapsed, budget, max_steps):
     """Linear warmup, plateau, cosine cooldown to 10% in the final 35%."""
     progress = min(1.0, step / max_steps if max_steps else elapsed / max(budget, 1))
-    warmup = min(1.0, (step + 1) / min(180, max(1, max_steps // 12) if max_steps else 180))
-    return warmup * (0.55 + 0.45 * math.cos(math.pi * max(0.0, (progress - 0.65) / 0.35)))
+    warmup = min(
+        1.0, (step + 1) / min(180, max(1, max_steps // 12) if max_steps else 180)
+    )
+    return warmup * (
+        0.55 + 0.45 * math.cos(math.pi * max(0.0, (progress - 0.65) / 0.35))
+    )
 
 
 def execute(args):
@@ -154,7 +297,11 @@ def execute(args):
     if not args.smoke:
         if not torch.cuda.is_available():
             raise RuntimeError("GPU required unless --smoke")
-        log(stage="hardware", name=torch.cuda.get_device_name(), torch=str(torch.__version__))
+        log(
+            stage="hardware",
+            name=torch.cuda.get_device_name(),
+            torch=str(torch.__version__),
+        )
     enc = CorpusEncoder(potion_dir=args.potion_dir)
 
     def source(split):
@@ -184,7 +331,9 @@ def execute(args):
     torch.manual_seed(args.seed)
     cfg = Config(context=args.context, token=args.arm == "both")
     if args.smoke:
-        cfg = dataclasses.replace(cfg, width=48, heads=3, depth=2, buckets=1024, token_dim=12)
+        cfg = dataclasses.replace(
+            cfg, width=48, heads=3, depth=2, buckets=1024, token_dim=12
+        )
     model = Model(cfg).to(device)
     stats = dict(
         bank=bank.stats(),
@@ -258,12 +407,21 @@ def execute(args):
             for g in opt.param_groups:
                 g["lr"] = g["initial_lr"] * scale
         model.zero_grad(set_to_none=True)
-        for _ in range(args.accum):
-            x, y, feat, indices, _first = next(train)
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        for micro in range(args.accum):
+            batch = next(train, None)
+            if batch is None:
+                log(stage="corpus_exhausted", step=step, discarded_microbatches=micro)
+                break
+            x, y, feat, indices, _first = batch
+            with torch.autocast(
+                "cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"
+            ):
                 loss = model(x, feat, indices, targets=y) / args.accum
             loss.backward()
             loss_total.add_(loss.detach())
+        if batch is None:
+            model.zero_grad(set_to_none=True)
+            break
         grad = torch.nn.utils.clip_grad_norm_(dense, 1.0, foreach=True)
         for opt in opts:
             opt.step()
@@ -289,20 +447,25 @@ def execute(args):
             report.update(metrics)
             last_tokens, last_step, since = tokens, step, t
             loss_total.zero_()
-        if (tokens >= next_val or step == 25) and not done:
+        if (
+            (tokens >= next_val or step == 25)
+            and not done
+            and elapsed() - base < budget - 20
+        ):
             assess(["next"], min(args.val_tokens, 131072))
             if tokens >= next_val:
                 next_val += args.eval_interval
-        if elapsed() >= checkpoint_at and not done:
-            pub.checkpoint(model, report)
-            checkpoint_at = elapsed() + 1200
-        elif elapsed() >= progress_at and not done:
-            pub.progress(report)
-            progress_at = elapsed() + 120
+        if elapsed() >= checkpoint_at and not done and elapsed() - base < budget - 120:
+            if pub.checkpoint(model, report):
+                checkpoint_at = elapsed() + 1200
+        elif elapsed() >= progress_at and not done and elapsed() - base < budget - 30:
+            if pub.progress(report):
+                progress_at = elapsed() + 120
+    train.close()
     if not step:
         raise RuntimeError("No training steps completed")
     report.update(step=step, tokens=tokens)
-    assess(["next", "off", "shuffled", "key"], args.val_tokens)
+    assess(["next", "off", "shuffled", "key", "mean"], args.val_tokens)
     report.update(elapsed_s=round(elapsed(), 2))
     if device.type == "cuda":
         report["peak_bytes"] = torch.cuda.max_memory_allocated()
@@ -314,8 +477,16 @@ def parse(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--arm", choices=["sentence", "both"], required=True)
     p.add_argument("--out", type=Path, default=Path("result"))
-    p.add_argument("--repo", help="Pre-created Hugging Face model repo. Omit for local only.")
-    p.add_argument("--bank-repo")
+    p.add_argument(
+        "--repo", help="Pre-created Hugging Face model repo. Omit for local only."
+    )
+    p.add_argument("--read", choices=["next", "mean"], default="next")
+    reference = p.add_mutually_exclusive_group()
+    reference.add_argument("--bank-repo")
+    reference.add_argument(
+        "--reference-bucket", help="HF bucket with final merged reference"
+    )
+    p.add_argument("--strategy", choices=["mean", "sampled"], default="mean")
     p.add_argument("--bank-revision")
     p.add_argument("--potion-dir")
     p.add_argument("--seconds", type=int, default=7200)
@@ -338,7 +509,7 @@ def parse(argv=None):
     p.add_argument("--fixture", action="store_true")
     a = p.parse_args(argv)
     if a.smoke:
-        if a.repo or a.bank_repo:
+        if a.repo or a.bank_repo or a.reference_bucket:
             p.error("Smoke tests are local only")
         a.chunk, a.slots, a.batch, a.context, a.accum, a.val_tokens, a.workers = (
             4096,
@@ -352,7 +523,12 @@ def parse(argv=None):
         a.steps = a.steps or 3
     if a.fixture and not a.smoke:
         p.error("--fixture requires --smoke")
-    if min(a.slots, a.val_tokens, a.batch, a.accum, a.context, a.chunk, a.eval_interval) < 1:
+    if (
+        min(
+            a.slots, a.val_tokens, a.batch, a.accum, a.context, a.chunk, a.eval_interval
+        )
+        < 1
+    ):
         p.error("Expected positive batch, memory, validation and sequence dimensions.")
     return a
 
