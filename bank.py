@@ -321,32 +321,77 @@ class SentenceBank:
             ]
         )
 
-    def _read(self, q, k, temperature, mode, probes):
-        present = q.norm(dim=1, keepdim=True) > 0
+    def _pages(self, q, probes):
         dtype = torch.float16 if self.keys.is_cuda else torch.float32
         q = F.normalize(q, dim=1).to(dtype).contiguous()
         page_scores, pages = (q @ self.centers.to(dtype).T).topk(probes, dim=1, sorted=False)
-        if mode == "mean":
-            weights = (page_scores.float() / temperature).softmax(dim=1)
-            mixed = (weights.unsqueeze(-1) * self.page_values[pages].float()).sum(dim=1)
-            return torch.where(present, mixed - self.value_mean, 0.0)
+        return q, page_scores, pages
+
+    def _neighbors(self, q, pages, k, temperature, mode):
+        """Internal zero-based row IDs. Padding must also be masked after shuffling."""
         starts, lengths = self.starts[pages], self.lengths[pages]
         scores = self._scores(q, starts, lengths)
         sims, where = scores.topk(min(k, scores.size(1)), dim=1, sorted=False)
         ids = starts.gather(1, where // self.page_size) + where % self.page_size
         # Padded scores are -inf. Their softmax weight is zero.
-        ids.masked_fill_(~torch.isfinite(sims), 0)
+        valid = torch.isfinite(sims)
+        ids.masked_fill_(~valid, 0)
         if mode == "shuffled":
             if self._shuffle is None:
                 rng = torch.Generator().manual_seed(1349 + self.seed)
                 self._shuffle = torch.randperm(len(self), generator=rng).to(self.device)
             ids = self._shuffle[ids]
+        return ids, (sims / temperature).softmax(dim=1), valid
+
+    def _read(self, q, k, temperature, mode, probes):
+        present = q.norm(dim=1, keepdim=True) > 0
+        q, page_scores, pages = self._pages(q, probes)
+        if mode == "mean":
+            weights = (page_scores.float() / temperature).softmax(dim=1)
+            mixed = (weights.unsqueeze(-1) * self.page_values[pages].float()).sum(dim=1)
+            return torch.where(present, mixed - self.value_mean, 0.0)
+        ids, weights, _ = self._neighbors(q, pages, k, temperature, mode)
         table, mean = (
             (self.keys, self.key_mean) if mode == "key" else (self.values, self.value_mean)
         )
-        weights = (sims / temperature).softmax(dim=1)
         mixed = (table[ids].float() * weights.unsqueeze(-1)).sum(dim=1)
         return torch.where(present, mixed - mean, 0.0)
+
+    def _queries(self, q, k, temperature, probes):
+        if k < 1 or probes < 1 or not 0 < temperature < math.inf:
+            raise ValueError("Invalid top-k, number of probes or temperature")
+        q = torch.as_tensor(q, dtype=torch.float32, device=self.device)
+        if q.ndim != 2 or q.shape[1] != self.dim:
+            raise ValueError(f"Queries must have shape [N, {self.dim}]")
+        probes = min(probes, len(self.starts))
+        step = max(1, min(4096, 32_000_000 // max(len(self.starts), probes * self.page_size)))
+        return q, probes, step
+
+    @torch.no_grad()
+    def route(self, q, k=8, temperature=0.07, mode="next", probes=8):
+        """Return [N, K] one-based embedding IDs (long) and FP32 interpolation weights.
+
+        K is capped at the candidate width of the probed pages. Zero queries,
+        padded slots and disabled reads have ID and weight zero. No successor
+        vectors are accessed. Perform the learned embedding lookup outside
+        this function so that its parameters can receive gradients.
+        """
+        if mode not in ("next", "shuffled", "off"):
+            raise ValueError(f"Unsupported route mode {mode!r}")
+        q, probes, step = self._queries(q, k, temperature, probes)
+        if mode == "off" or len(q) == 0:
+            shape = (len(q), min(k, probes * self.page_size))
+            return q.new_zeros(shape, dtype=torch.long), q.new_zeros(shape)
+        rows, weights = [], []
+        with torch.autocast(device_type=self.device.type, enabled=False):
+            for block in q.split(step):
+                present = block.norm(dim=1, keepdim=True) > 0
+                x, _, pages = self._pages(block, probes)
+                ids, w, valid = self._neighbors(x, pages, k, temperature, mode)
+                missing = ~(present & valid)
+                rows.append((ids + 1).masked_fill_(missing, 0))
+                weights.append(w.masked_fill_(missing, 0))
+        return torch.cat(rows), torch.cat(weights)
 
     @torch.no_grad()
     def lookup(self, q, k=8, temperature=0.07, mode="next", probes=8):
@@ -355,16 +400,10 @@ class SentenceBank:
         For a diagnostic exhaustive lookup, set probes >= bank.stats()['pages']
         on a small bank. Normal reads have fixed candidate cost per query.
         """
-        if k < 1 or probes < 1 or not 0 < temperature < math.inf:
-            raise ValueError("Invalid top-k, number of probes or temperature")
         if mode not in ("next", "mean", "key", "shuffled", "off"):
             raise ValueError(f"Unknown memory mode {mode!r}")
-        q = torch.as_tensor(q, dtype=torch.float32, device=self.device)
-        if q.ndim != 2 or q.shape[1] != self.dim:
-            raise ValueError(f"Queries must have shape [N, {self.dim}]")
+        q, probes, step = self._queries(q, k, temperature, probes)
         if mode == "off" or len(q) == 0:
             return torch.zeros_like(q)
-        probes = min(probes, len(self.starts))
-        step = max(1, min(4096, 32_000_000 // max(len(self.starts), probes * self.page_size)))
         with torch.autocast(device_type=self.device.type, enabled=False):
             return torch.cat([self._read(x, k, temperature, mode, probes) for x in q.split(step)])

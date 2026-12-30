@@ -84,6 +84,77 @@ class BankTests(unittest.TestCase):
             out = b.lookup(vec, mode="mean", probes=1)
         torch.testing.assert_close(out, b.page_values[page].float() - b.value_mean)
 
+    def test_route_reconstructs_lookup(self):
+        queries = torch.cat([self.x[:9], self.x[:1] * 0]).requires_grad_()
+        for device in ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]:
+            b = self.bank.to(device)
+            table = F.pad(b.values.float(), (0, 0, 1, 0))
+            for mode in ("next", "shuffled", "off"):
+                for k, probes in ((1, 1), (8, 8), (64, 1), (500, 500)):
+                    opts = {"k": k, "probes": probes, "temperature": 0.13, "mode": mode}
+                    expected = b.lookup(queries, **opts)
+                    with (
+                        patch.object(b, "values", None),
+                        patch.object(b, "value_mean", None),
+                        patch.object(b, "page_values", None),
+                        torch.autocast(device, dtype=torch.bfloat16),
+                    ):
+                        rows, weights = b.route(queries, **opts)
+                    width = min(k, min(probes, len(b.starts)) * b.page_size)
+                    self.assertEqual(rows.shape, (len(queries), width))
+                    self.assertEqual(rows.shape, weights.shape)
+                    self.assertEqual(rows.dtype, torch.long)
+                    self.assertEqual(weights.dtype, torch.float32)
+                    self.assertEqual(rows.device, b.device)
+                    self.assertEqual(weights.device, b.device)
+                    self.assertFalse(weights.requires_grad)
+                    self.assertTrue(((rows >= 0) & (rows <= len(b))).all())
+                    self.assertTrue(weights[rows == 0].eq(0).all())
+                    self.assertTrue(rows[-1].eq(0).all())
+                    if mode == "off":
+                        self.assertTrue(rows.eq(0).all())
+                    else:
+                        torch.testing.assert_close(weights[:-1].sum(1), weights.new_ones(9))
+                        if probes == 500:
+                            self.assertTrue((rows[:-1] > 0).sum(1).eq(len(b)).all())
+                    mixed = (table[rows] * weights.unsqueeze(-1)).sum(1)
+                    active = (rows > 0).any(1, keepdim=True)
+                    got = torch.where(active, mixed - b.value_mean, 0.0)
+                    torch.testing.assert_close(got, expected)
+
+    def test_route_controls_and_padding(self):
+        b = self.bank
+        q = self.x[:5].numpy()
+        rows, weights = b.route(q, k=64, probes=1)
+        shuffled, shuffled_w = b.route(q, k=64, mode="shuffled", probes=1)
+        torch.testing.assert_close(weights, shuffled_w)
+        permutation = torch.randperm(len(b), generator=torch.Generator().manual_seed(1349 + b.seed))
+        expected = torch.where(rows > 0, permutation[rows - 1] + 1, 0)
+        torch.testing.assert_close(shuffled, expected)
+        embedding = torch.nn.Embedding(len(b) + 1, 4, padding_idx=0, sparse=True)
+        (embedding(rows) * weights[..., None]).sum().backward()
+        grad_rows = embedding.weight.grad.coalesce().indices()[0]
+        torch.testing.assert_close(grad_rows, rows[rows > 0].unique())
+        with patch.object(b, "_scores", side_effect=AssertionError("unexpected scan")):
+            for mode in ("next", "off", "shuffled"):
+                ids, w = b.route(q[:0], mode=mode)
+                self.assertEqual(ids.shape, (0, 8))
+                self.assertEqual(w.shape, ids.shape)
+            off, off_w = b.route(q, mode="off")
+            self.assertTrue(off.eq(0).all() and off_w.eq(0).all())
+        for kwargs in (
+            {"mode": "mean"},
+            {"mode": "key"},
+            {"mode": "bad"},
+            {"temperature": 0},
+            {"probes": 0},
+            {"k": -1},
+        ):
+            with self.assertRaises(ValueError):
+                b.route(q, **kwargs)
+        with self.assertRaises(ValueError):
+            b.route(q[:, :-1])
+
     def test_paired_means(self):
         x = self.x[:7].clone()
         y = F.normalize(self.y[:7]) * torch.arange(7)[:, None] / 8

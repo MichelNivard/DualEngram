@@ -1,9 +1,12 @@
-"""Compare four DualEngram arms using only the Python standard library.
+"""Compare four DualEngram runs with optional Plain and Token controls.
 
-Run with no arguments to read the four public metrics files anonymously.
-Alternatively pass four local JSON files (or directories containing metrics.json)
-in this order: Sentence-Sampled, Both-Sampled, Sentence, Both.
-Use --csv scores.csv to export the observations and factorial contrasts.
+Run with no arguments to read four public reports anonymously. Use --plain
+and/or --token to include controls. Alternatively pass four to six local
+JSON files or directories containing metrics.json in this order.
+
+  Sentence-Sampled  Both-Sampled  Sentence  Both  [Plain]  [Token]
+
+Use --csv scores.csv to export observations and contrasts.
 """
 
 import argparse
@@ -21,6 +24,8 @@ REPOS = tuple(
     "MichelNivard/DualEngram-100M-" + arm.title() + ("-Sampled" if strategy == "sampled" else "")
     for strategy, arm in CELLS
 )
+CONTROL_NAMES = {"plain": "Plain", "token": "Token only"}
+CONTROL_REPOS = {arm: f"MichelNivard/DualEngram-100M-{arm.title()}" for arm in CONTROL_NAMES}
 MODES = ("next", "off", "shuffled", "key", "mean")
 CONTRASTS = {
     "token": (-0.5, 0.5, -0.5, 0.5),
@@ -40,6 +45,7 @@ FIELDS = (
     "accuracy",
     "first_nll",
     "starts",
+    "ppl_pct",
 )
 
 
@@ -56,6 +62,45 @@ def read_public(repo):
         if exc.code == 404:
             return None
         raise
+
+
+def add_inputs(parser):
+    parser.add_argument(
+        "files", nargs="*", type=Path, help="Four local paths and optional Plain and Token paths"
+    )
+    parser.add_argument("--plain", action="store_true", help="Include the public Plain baseline")
+    parser.add_argument("--token", action="store_true", help="Include the public Token baseline")
+
+
+def read_reports(files, plain=False, token=False):
+    """Use only the supplied files in local mode, even when one is missing."""
+    requested = [arm for arm, enabled in (("plain", plain), ("token", token)) if enabled]
+    if not files:
+        return [read_public(repo) for repo in (*REPOS, *(CONTROL_REPOS[a] for a in requested))]
+    if len(files) not in (4, 5, 6):
+        raise ValueError("Provide four local paths plus optional Plain and Token paths")
+    paths = [p / "metrics.json" if p.is_dir() else p for p in files]
+    reports = [json.loads(p.read_text(encoding="utf-8")) for p in paths]
+    if not set(requested).issubset(controls(reports)):
+        raise ValueError("Provide a local path for each requested control")
+    return reports
+
+
+def controls(reports):
+    if len(reports) == 4:
+        return ()
+    if len(reports) == 6:
+        return ("plain", "token")
+    if len(reports) == 5:
+        arm = (reports[-1] or {}).get("arm", "plain")
+        if arm in CONTROL_NAMES:
+            return (arm,)
+    raise ValueError("Expected the four memory models and optional Plain and Token controls")
+
+
+def indexed_reports(reports):
+    cells = (*CELLS, *(("", arm) for arm in controls(reports)))
+    return [_index(report, cell) for report, cell in zip(reports, cells)]
 
 
 def _positive(value, key):
@@ -91,15 +136,16 @@ def _index(report, cell):
     strategy, arm = cell
     if report.get("arm") != arm:
         raise ValueError(f"Expected {strategy} {arm}. Check the input order.")
-    bank = report.get("stats", {}).get("bank", {})
-    if bank.get("strategy", strategy) != strategy:
+    control = arm in CONTROL_NAMES
+    bank = report.get("stats", {}).get("bank") or {}
+    if not control and bank.get("strategy", strategy) != strategy:
         raise ValueError(f"Incorrect reference strategy for {strategy} {arm}")
     end = _positive(report.get("tokens"), "training tokens")
     by_mode = {}
     for raw in report["evaluations"]:
         mode = raw.get("mode")
-        if mode not in MODES:
-            raise ValueError("Unknown evaluation mode")
+        if mode not in MODES or (control and mode != "off"):
+            raise ValueError(f"Unexpected evaluation mode for {arm}")
         row = _score(raw)
         if row["tokens"] > end:
             raise ValueError("Evaluation beyond the reported training budget")
@@ -107,24 +153,36 @@ def _index(report, cell):
         if key in by_mode and by_mode[key] != row:
             raise ValueError("Conflicting evaluations at the same token count, size and mode")
         by_mode[key] = row
-    final_sizes = {n for tokens, n, mode in by_mode if tokens == end and mode != "next"}
+    if control:
+        # Both controls use off. An explicit final flag is authoritative, even
+        # on short local runs. Older reports used a fixed 1 Mi-token final set.
+        sizes = {n for tokens, n, _ in by_mode if tokens == end}
+        final_sizes = sizes & {1_048_576}
+        if "final" in report:
+            final_sizes = {max(sizes)} if sizes and report["final"] is True else set()
+    else:
+        final_sizes = {n for tokens, n, mode in by_mode if tokens == end and mode != "next"}
     if len(final_sizes) > 1:
         raise ValueError("Inconsistent evaluation sizes across final modes")
     interim, final = {}, {}
     for (tokens, n, mode), row in by_mode.items():
         if tokens == end and n in final_sizes:
             final[mode] = row
-        elif mode == "next":
+        elif mode == ("off" if control else "next"):
             interim[tokens, n] = row
     return interim, final
 
 
+def _check_boundaries(rows):
+    if len({r["starts"] for r in rows if "starts" in r and r["starts"] is not None}) > 1:
+        raise ValueError("Sentence-boundary counts differ on the same evaluation length")
+
+
 def _effects(rows):
     """Compute each contrast on its own scale, including arithmetic PPL differences."""
-    if not all(rows) or len({r["n"] for r in rows}) != 1:
+    if len(rows) != 4 or not all(rows) or len({r["n"] for r in rows}) != 1:
         return {}
-    if len({r["starts"] for r in rows if "starts" in r}) > 1:
-        raise ValueError("Sentence-boundary counts differ on the same evaluation length")
+    _check_boundaries(rows)
     tokens = {r["tokens"] for r in rows}
     return {
         name: {
@@ -136,25 +194,107 @@ def _effects(rows):
     }
 
 
-def compare(reports):
-    """Return one matched group and the terminal rows grouped by read mode."""
-    if len(reports) != 4:
-        raise ValueError("Expected four metric files")
-    stats = [r.get("stats", {}) for r in reports if r is not None]
-    for key in ("data_revision", "encoder_revision"):
-        if len({s[key] for s in stats if s.get(key)}) > 1:
-            raise ValueError(f"Different {key} values across runs")
-    fingerprints = {s.get("bank", {}).get("fingerprint") for s in stats}
-    if len(fingerprints - {None}) > 1:
-        raise ValueError("Reference codebook fingerprints differ")
-    indexed = [_index(r, cell) for r, cell in zip(reports, CELLS)]
+def _latest(indexed):
     common = set.intersection(*(set(interim) for interim, _ in indexed))
     # Lexicographic (training tokens, evaluation n). No interpolation or nearest steps.
-    matched = [interim[max(common)] for interim, _ in indexed] if common else []
-    final = {mode: [end.get(mode) for _, end in indexed] for mode in MODES}
-    return [("matched", "next", matched)] + [
+    if not common:
+        return []
+    key = max(common)
+    rows = [interim[key] for interim, _ in indexed]
+    _check_boundaries(rows)
+    return rows
+
+
+def _deltas(baselines, rows):
+    """Model minus control. Compare both memories to Token, all models to Plain."""
+    out = {}
+    for j, baseline in enumerate(baselines, 4):
+        base = rows[j]
+        for i, row in enumerate(rows):
+            if i == j or (baseline == "token" and i not in (1, 3)):
+                continue
+            out[i, baseline] = {
+                "tokens": row["tokens"],
+                "n": row["n"],
+                "nll": row["nll"] - base["nll"],
+                "ppl": row["ppl"] - base["ppl"],
+                "ppl_pct": 100 * (row["ppl"] / base["ppl"] - 1),
+            }
+    return out
+
+
+def compare(reports):
+    """Retain the four-way match even when a control is still catching up."""
+    baselines = controls(reports)
+    for key, inputs in (("data_revision", reports), ("encoder_revision", reports[:4])):
+        revisions = {(r.get("stats") or {}).get(key) for r in inputs if r is not None}
+        if len(revisions - {None}) > 1:
+            raise ValueError(f"Different {key} values across runs")
+    stats = [r.get("stats", {}) for r in reports[:4] if r is not None]
+    fingerprints = {(s.get("bank") or {}).get("fingerprint") for s in stats}
+    if len(fingerprints - {None}) > 1:
+        raise ValueError("Reference codebook fingerprints differ")
+    indexed = indexed_reports(reports)
+    final = {mode: [end.get(mode) for _, end in indexed[:4]] for mode in MODES}
+    groups = [("matched", "next", _latest(indexed[:4]))] + [
         ("final", mode, rows) for mode, rows in final.items() if any(rows)
     ]
+    if baselines:
+        groups.append(("controlled", baselines, _latest(indexed)))
+        for arm, (_, endpoint) in zip(baselines, indexed[4:]):
+            if endpoint:
+                groups.append(("control_final", arm, [endpoint["off"]]))
+    return groups
+
+
+def _baseline_section(baselines, rows, finals):
+    lines = ["", "## Controls trained without sentence memory", ""]
+    if "plain" in baselines:
+        lines.append("Plain has no memory tables.")
+    if "token" in baselines:
+        lines.append(
+            "Token only keeps its token table active. Compare each dual model "
+            "with Token only to assess adding sentence memory."
+        )
+    if rows:
+        names = [CONTROL_NAMES[a] for a in baselines]
+        deltas = _deltas(baselines, rows)
+        lines += [
+            "",
+            (
+                f"All {len(rows)} models saw {rows[0]['tokens']:,} training tokens and were scored "
+                f"on {rows[0]['n']:,} held-out tokens. Differences are ΔNLL / ΔPPL "
+                "(relative PPL change). Negative values favor the row model."
+            ),
+            "",
+            "| Model | NLL | PPL | " + " | ".join("vs " + s for s in names) + " |",
+            "| --- | ---: | ---: |" + " ---: |" * len(names),
+        ]
+        for i in [*range(4, len(rows)), 0, 1, 2, 3]:
+            label = LABELS[i] if i < 4 else names[i - 4]
+            values = []
+            for name in baselines:
+                d = deltas.get((i, name))
+                values.append(f"{_pair(d, '+')} ({d['ppl_pct']:+.2f}%)" if d else "—")
+            lines.append(
+                f"| {label} | {rows[i]['nll']:.5f} | {rows[i]['ppl']:.3f} | "
+                + " | ".join(values)
+                + " |"
+            )
+    else:
+        lines += ["", "No shared interim evaluation with all requested controls yet."]
+    if finals:
+        lines += [
+            "",
+            "| Final control | Training tokens | Evaluation tokens | NLL | PPL |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        ]
+        for arm, row in finals.items():
+            lines.append(
+                f"| {CONTROL_NAMES[arm]} | {row['tokens']:,} | {row['n']:,} | "
+                f"{row['nll']:.5f} | {row['ppl']:.3f} |"
+            )
+    return lines
 
 
 def _format(row, metric, fmt):
@@ -166,6 +306,9 @@ def _pair(row, sign=""):
 
 
 def markdown(groups):
+    extra = [(arms, rows) for phase, arms, rows in groups if phase == "controlled"]
+    finals = {arm: rows[0] for phase, arm, rows in groups if phase == "control_final"}
+    groups = [g for g in groups if g[0] in ("matched", "final")]
     lines = ["# DualEngram 2 × 2", "", "## Matched interim evaluation", ""]
     matched = groups[0][2]
     if matched:
@@ -187,6 +330,8 @@ def markdown(groups):
         lines.append(
             "No common interim training count and evaluation size yet. No interpolation used."
         )
+    for baselines, rows in extra:
+        lines += _baseline_section(baselines, rows, finals)
     lines += ["", "## Final evaluations", ""]
     if len(groups) > 1:
         lines += [
@@ -256,6 +401,28 @@ def write_csv(path, groups):
         writer = csv.DictWriter(handle, fieldnames=FIELDS)
         writer.writeheader()
         for phase, mode, rows in groups:
+            if phase == "control_final":
+                writer.writerow(dict(phase="final", mode="off", arm=mode, **rows[0]))
+                continue
+            if phase == "controlled":
+                if rows:
+                    baselines = mode
+                    cells = (*CELLS, *(("", arm) for arm in baselines))
+                    deltas = _deltas(baselines, rows)
+                    for i, ((strategy, arm), row) in enumerate(zip(cells, rows)):
+                        labels = {
+                            "phase": phase,
+                            "mode": "next" if i < 4 else "off",
+                            "strategy": strategy,
+                            "arm": arm,
+                        }
+                        writer.writerow({**labels, **row})
+                        for name in baselines:
+                            if (i, name) in deltas:
+                                writer.writerow(
+                                    {**labels, "contrast": "minus_" + name, **deltas[i, name]}
+                                )
+                continue
             for (strategy, arm), row in zip(CELLS, rows):
                 if row:
                     writer.writerow(dict(phase=phase, mode=mode, strategy=strategy, arm=arm, **row))
@@ -267,26 +434,27 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument(
-        "files", nargs="*", type=Path, help="Four local JSON files or run directories"
-    )
+    add_inputs(parser)
     parser.add_argument(
         "--csv", type=Path, help="Optional long-form CSV of metrics and differences"
     )
     args = parser.parse_args(argv)
-    if len(args.files) not in (0, 4):
-        parser.error("Pass either four local paths or no paths for the public runs")
     try:
         if args.files:
             paths = [p / "metrics.json" if p.is_dir() else p for p in args.files]
             if args.csv and any(args.csv.resolve() == p.resolve() for p in paths):
                 parser.error("CSV would overwrite an input file")
-            reports = [json.loads(p.read_text(encoding="utf-8")) for p in paths]
-        else:
-            reports = [read_public(repo) for repo in REPOS]
-        groups = compare(reports)
+        reports = read_reports(args.files, args.plain, args.token)
+        # A missing optional fifth report has no arm metadata. Report the
+        # requested name below and keep the four-run summary unchanged.
+        groups = compare(reports[:4] if len(reports) == 5 and reports[-1] is None else reports)
         text = markdown(groups)
-        missing = [label for label, report in zip(LABELS, reports) if report is None]
+        labels = list(LABELS)
+        if args.plain:
+            labels.append("Plain")
+        if args.token:
+            labels.append("Token only")
+        missing = [label for label, report in zip(labels, reports) if report is None]
         if missing:
             text += "\n\nAwaiting public metrics for " + ", ".join(missing) + "."
         if args.csv:

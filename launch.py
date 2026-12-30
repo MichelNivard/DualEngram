@@ -72,6 +72,9 @@ def main():
     )
     group.add_argument("--reference-bucket", help="Read a shared merged reference")
     p.add_argument("--strategy", choices=["mean", "sampled"], default="mean")
+    p.add_argument(
+        "--learned", action="store_true", help="Learn values at fixed mean addresses"
+    )
     p.add_argument("--seconds", type=int, default=7200)
     p.add_argument(
         "--outer-timeout",
@@ -85,6 +88,10 @@ def main():
     p.add_argument("--no-compile", action="store_true")
     args = p.parse_args()
     no_sentence = args.arm in ("plain", "token")
+    if args.learned and (no_sentence or args.strategy != "mean" or not args.bank_repo):
+        p.error(
+            "Learned sentence memory requires sentence or both and a shared mean --bank-repo"
+        )
     if no_sentence and (
         args.bank_repo or args.reference_bucket or args.strategy != "mean"
     ):
@@ -122,6 +129,8 @@ def main():
     ]
     if args.no_compile:
         cmd += ["--no-compile"]
+    if args.learned:
+        cmd += ["--learned"]
     if args.reference_bucket:
         cmd += ["--reference-bucket", args.reference_bucket]
     if not (args.reference_bucket or args.bank_repo) and args.strategy == "sampled":
@@ -141,7 +150,7 @@ def main():
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     }
     print(
-        f"{args.arm} ({args.strategy if not no_sentence else 'none'}) -> {args.repo}, one H200, {args.seconds - reserve}s cutoff, {timeout}s timeout, SHA256 {digest}",
+        f"{args.arm} ({'learned' if args.learned else args.strategy if not no_sentence else 'none'}) -> {args.repo}, one H200, {args.seconds - reserve}s cutoff, {timeout}s timeout, SHA256 {digest}",
         flush=True,
     )
     if not args.submit:
@@ -164,7 +173,7 @@ def main():
         bank = api.model_info(args.bank_repo, files_metadata=True)
         if bank.private or not any(f.rfilename == "bank.pt" for f in bank.siblings):
             p.error("Bank unavailable")
-        if args.arm == "both" and not any(
+        if (args.arm == "both" or args.learned) and not any(
             f.rfilename == "metrics.json" for f in bank.siblings
         ):
             p.error("Wait for the first bank metrics before starting the matched run")
@@ -181,7 +190,9 @@ def main():
     if price.unit_label != "minute" or price.unit_cost_micro_usd * 60 > 5_000_000:
         p.error("H200 pricing changed, expected at most $5 per hour")
     title = "dualengram-100m-" + (
-        args.arm if no_sentence else args.strategy + "-" + args.arm
+        args.arm
+        if no_sentence
+        else ("learned" if args.learned else args.strategy) + "-" + args.arm
     )
     if any(
         (getattr(job, "labels", {}) or {}).get("name") == title

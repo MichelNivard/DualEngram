@@ -8,7 +8,7 @@ Original implementation following methods in
   Muon, momentum ramp and separate learning rates).
 
 Build the model in float32 and run forward under BF16 autocast on a GPU.
-The optional, large sparse token table stays in BF16. For a CUDA run,
+Both optional sparse tables stay in BF16. For a CUDA run,
 construct inside 'with torch.device("cuda"):' to skip a large host allocation.
 """
 
@@ -33,8 +33,13 @@ class Config:
     sentence_dim: int = 256
     buckets: int = 5242880  # per order, 2 orders
     token_dim: int = 128
+    learned_rows: int = 0  # live sentence content rows, excluding padding
 
     def __post_init__(self):
+        if type(self.learned_rows) is not int or self.learned_rows < 0:
+            raise ValueError("learned_rows must be a nonnegative integer")
+        if self.learned_rows and not self.sentence:
+            raise ValueError("Learned sentence contents require sentence=True")
         if (
             min(
                 self.width,
@@ -123,6 +128,21 @@ class Gate(nn.Module):
         return x + self.gate(norm(x)).sigmoid() * y
 
 
+def _empty_slots(rows, dim, device):
+    """Zero-initialized memory with no RNG draw, including padding at row zero."""
+    if device.type == "cpu" and not torch.cuda.is_available() and rows * dim >= 2**27:
+        # Large CPU smoke tests can use OS demand-zero pages. The BF16
+        # view shares storage and only touched pages need physical RAM.
+        import numpy as np
+
+        w = torch.from_numpy(np.zeros((rows, dim), dtype=np.uint16)).view(
+            torch.bfloat16
+        )
+    else:
+        w = torch.zeros(rows, dim, dtype=torch.bfloat16, device=device)
+    return nn.Embedding(rows, dim, padding_idx=0, sparse=True, _weight=w)
+
+
 class Model(nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -142,23 +162,8 @@ class Model(nn.Module):
             self.sentence_gate = sent_gate
         if c.token:
             self.token_gate = tok_gate
-            # Empty rows contribute no random noise. Gate.value has no bias.
-            rows = 2 * c.buckets + 1
-            if (
-                self.word.weight.device.type == "cpu"
-                and not torch.cuda.is_available()
-                and rows * c.token_dim >= 2**27
-            ):
-                # Large CPU smoke tests can use OS demand-zero pages. The BF16
-                # view shares storage and only touched pages need physical RAM.
-                import numpy as np
-
-                w = torch.from_numpy(np.zeros((rows, c.token_dim), dtype=np.uint16))
-                w = w.view(torch.bfloat16)
-            else:
-                w = torch.zeros(rows, c.token_dim, dtype=torch.bfloat16)
-            self.slots = nn.Embedding(
-                rows, c.token_dim, padding_idx=0, sparse=True, _weight=w
+            self.slots = _empty_slots(
+                2 * c.buckets + 1, c.token_dim, self.word.weight.device
             )
             signs = (
                 torch.randint(0, 2, (256, c.token_dim), dtype=torch.int8)
@@ -166,6 +171,10 @@ class Model(nn.Module):
                 .sub_(1)
             )
             self.register_buffer("signs", signs.bfloat16())
+        if c.learned_rows:
+            self.sentence_slots = _empty_slots(
+                c.learned_rows + 1, c.sentence_dim, self.word.weight.device
+            )
         self._block_fn = None
 
     def compile_dense(self, **kwargs):
@@ -175,17 +184,33 @@ class Model(nn.Module):
 
     def dense_parameters(self):
         for name, p in self.named_parameters():
-            if name != "slots.weight":
+            if name not in ("slots.weight", "sentence_slots.weight"):
                 yield p
+
+    def _read_sentence_slots(self, rows, weights):
+        """Map one-based global addresses to one differentiable vector per query."""
+        if not self.cfg.learned_rows:
+            raise ValueError("A sentence read plan requires learned_rows > 0")
+        if rows.ndim != 2 or rows.shape != weights.shape:
+            raise ValueError(
+                "Sentence rows and weights must have matching [N, K] shapes"
+            )
+        # Route zero-weight neighbors to padding, keeping them out of sparse
+        # gradients and the per-row optimizer state even for all-zero plans.
+        values = self.sentence_slots(rows.masked_fill(weights == 0, 0))
+        return (values.float() * weights.float().unsqueeze(-1)).sum(dim=1)
 
     def forward(
         self, ids, sentence=None, indices=None, targets=None, *, last_only=False
     ):
         """ids [B,T]. Sentence features [B,T,D] or [N,D] with indices [B,T].
 
-        Indices of -1 or all-zero vectors mean no prior sentence. Other indices
-        must be causal. Targets, when present, are pre-shifted next tokens, -100 to
-        ignore. Returns logits [B,T,V] or scalar mean cross-entropy.
+        With learned_rows > 0, sentence can instead be a pair of [N,K]
+        matrices (global table row IDs and mixture weights). Row 0 is padding.
+        The local indices select queries in [0,N). Indices of -1 or all-zero
+        vectors mean no prior sentence. Other indices must be causal. Targets
+        are pre-shifted next tokens, -100 to ignore. Returns logits [B,T,V]
+        or scalar mean cross-entropy.
         Set last_only for [B,1,V] generation logits without the full readout.
         """
         if ids.size(1) > self.cfg.context:
@@ -206,6 +231,8 @@ class Model(nn.Module):
         )
         run = self._block_fn or Block.forward
         x = run(self.blocks[0], x, cs, sn)
+        if self.cfg.sentence and isinstance(sentence, tuple):
+            sentence = self._read_sentence_slots(*sentence)
         if self.cfg.sentence and sentence is not None and sentence.numel():
             if indices is not None:
                 # Never interpret a document's -1 sentinel as the final row.
@@ -300,7 +327,7 @@ class RowRMS(torch.optim.Optimizer):
         if p.grad is None:
             return
         if not p.grad.is_sparse:
-            raise RuntimeError("The token memory gradient must stay sparse")
+            raise RuntimeError("Memory table gradients must stay sparse")
         # Sum duplicate indices before computing the per-row second moment.
         g = p.grad.float().coalesce()
         idx = g.indices()[0]
@@ -348,6 +375,8 @@ def build_optimizers(
     opts = [muon, adam]
     if model.cfg.token:
         opts.append(RowRMS(model.slots.weight, token_lr))
+    if model.cfg.learned_rows:
+        opts.append(RowRMS(model.sentence_slots.weight, token_lr))
     for opt in opts:
         for group in opt.param_groups:
             group["initial_lr"] = group["lr"]

@@ -188,12 +188,19 @@ def make_memory(args, source, device):
 class Packed:
     """One block of full documents. All token positions use inclusive prefix events."""
 
-    def __init__(self, part, bank, mode, device=None):
+    def __init__(self, part, bank, mode, device=None, learned=False):
         device = bank.device if bank is not None else device
         self.tokens = torch.as_tensor(part.tokens.astype(np.int32), device=device)
         self.starts = torch.as_tensor(part.next_starts, device=device)
-        if bank is None:
+        self.routes = None
+        if bank is None or (learned and mode == "off"):
             self.indices = self.features = None
+            return
+        if learned:
+            # Only the addresses and mixing coefficients can be cached. Look
+            # up fresh embedding values inside each differentiable forward.
+            self.routes = bank.route(part.embeddings, mode=mode)
+            self.event_ids = part.sentence_ids
             return
         self.indices = torch.as_tensor(part.sentence_ids + 1, device=bank.device)
         # 0 = no completed sentence. Row t becomes visible at the closing token of t.
@@ -207,19 +214,33 @@ class Packed:
             stop = start + width
             x = self.tokens[start:stop].view(n, context)
             y = self.tokens[start + 1 : stop + 1].view(n, context).long()
+            first = self.starts[start:stop].view(n, context)
+            if self.routes is not None:
+                # Events form an ordered stream interrupted by -1 at each
+                # document reset. A window may begin mid-sentence. Keep the
+                # previous event even when its punctuation is outside x.
+                events = self.event_ids[start:stop]
+                active = events[events >= 0]
+                if not active.size:
+                    yield x, y, None, None, first
+                    continue
+                lo, hi = int(active[0]), int(active[-1]) + 1
+                local = np.maximum(events - lo, -1)
+                indices = torch.as_tensor(local, device=x.device).view(n, context)
+                yield x, y, tuple(t[lo:hi] for t in self.routes), indices, first
+                continue
             indices = (
                 None
                 if self.indices is None
                 else self.indices[start:stop].view(n, context)
             )
-            first = self.starts[start:stop].view(n, context)
             yield x, y, self.features, indices, first
 
 
 def stream(source, bank, args, device=None):
     for part in source("train"):
         # Discard only the incomplete final microbatch per preprocessing block.
-        yield from Packed(part, bank, args.read, device).chunks(
+        yield from Packed(part, bank, args.read, device, args.learned).chunks(
             args.batch, args.context
         )
 
@@ -243,9 +264,9 @@ def evaluate(model, parts, bank, args, mode, limit):
     device = model.word.weight.device
     totals = torch.zeros(4, device=device, dtype=torch.float64)
     for part in parts:
-        for x, y, feat, ids, first in Packed(part, bank, mode, device).chunks(
-            args.batch, args.context
-        ):
+        for x, y, feat, ids, first in Packed(
+            part, bank, mode, device, args.learned
+        ).chunks(args.batch, args.context):
             with torch.autocast(
                 "cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"
             ):
@@ -346,6 +367,7 @@ def execute(args):
         context=args.context,
         token=args.arm in ("token", "both"),
         sentence=not no_sentence,
+        learned_rows=len(bank) if args.learned else 0,
     )
     if args.smoke:
         cfg = dataclasses.replace(
@@ -368,6 +390,11 @@ def execute(args):
     )
     if bank is not None:
         stats.update(bank=bank.stats(), encoder_revision=POTION_REV)
+    if args.learned:
+        stats.update(
+            learned_rows=cfg.learned_rows,
+            sentence_table=model.sentence_slots.weight.numel(),
+        )
     report = dict(
         arm=args.arm,
         step=0,
@@ -482,10 +509,10 @@ def execute(args):
     if not step:
         raise RuntimeError("No training steps completed")
     report.update(step=step, tokens=tokens)
-    assess(
-        ["off"] if no_sentence else ["next", "off", "shuffled", "key", "mean"],
-        args.val_tokens,
-    )
+    modes = ["off"] if no_sentence else ["next", "off", "shuffled", "key", "mean"]
+    if args.learned:
+        modes = ["next", "off", "shuffled"]
+    assess(modes, args.val_tokens)
     report.update(elapsed_s=round(elapsed(), 2))
     if device.type == "cuda":
         report["peak_bytes"] = torch.cuda.max_memory_allocated()
@@ -503,6 +530,11 @@ def parse(argv=None):
         "--repo", help="Pre-created Hugging Face model repo. Omit for local only."
     )
     p.add_argument("--read", choices=["next", "mean"], default="next")
+    p.add_argument(
+        "--learned",
+        action="store_true",
+        help="Train sparse sentence values at fixed addresses instead of reading successors",
+    )
     reference = p.add_mutually_exclusive_group()
     reference.add_argument("--bank-repo")
     reference.add_argument(
@@ -530,8 +562,14 @@ def parse(argv=None):
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--fixture", action="store_true")
     a = p.parse_args(argv)
+    if a.learned and (a.read != "next" or a.strategy != "mean"):
+        p.error("Learned values use --strategy mean and --read next")
     if a.arm in ("plain", "token") and (
-        a.bank_repo or a.reference_bucket or a.read != "next" or a.strategy != "mean"
+        a.bank_repo
+        or a.reference_bucket
+        or a.read != "next"
+        or a.strategy != "mean"
+        or a.learned
     ):
         p.error("This arm does not accept a sentence memory")
     if a.smoke:

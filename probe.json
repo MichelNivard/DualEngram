@@ -1,0 +1,84 @@
+{
+  "pairs": 20000,
+  "neighbors": 8,
+  "probes": 8,
+  "temperature": 0.07,
+  "pairs_sha256": "38d881026c9d9186273794006df2ca408620094ab4d802dc34e922921ebb7878",
+  "mean": {
+    "stats": {
+      "rows": 2499763,
+      "transitions": 1000000000,
+      "nonempty": 2499763,
+      "support_min": 1,
+      "support_median": 219.0,
+      "support_max": 6068130,
+      "dim": 256,
+      "pages": 14757,
+      "page_size": 256,
+      "bytes": 2585105692
+    },
+    "raw_cosine": {
+      "global_mean": 0.23281001968497875,
+      "repeat_address": 0.2868979407745297,
+      "retrieved": 0.3513393861749908,
+      "shuffled": 0.2200376414131955
+    },
+    "centered_cosine": {
+      "repeat_address": 0.24768324226494878,
+      "retrieved": 0.275208984923386,
+      "shuffled": 0.0014702303196914726
+    },
+    "raw_gain_over_global": 0.11852936649001203,
+    "raw_gain_over_shuffle": 0.13130174476179526
+  },
+  "sampled": {
+    "stats": {
+      "rows": 2499763,
+      "transitions": 1000000000,
+      "nonempty": 2499763,
+      "support_min": 1,
+      "support_median": 219.0,
+      "support_max": 6068130,
+      "dim": 256,
+      "pages": 15824,
+      "page_size": 256,
+      "bytes": 2586215372
+    },
+    "raw_cosine": {
+      "global_mean": 0.23255672097029165,
+      "repeat_address": 0.2868979407745297,
+      "retrieved": 0.2702549621517537,
+      "shuffled": 0.11981177817683493
+    },
+    "centered_cosine": {
+      "repeat_address": 0.24768324226494878,
+      "retrieved": 0.1933227355666517,
+      "shuffled": 0.0009030786201765295
+    },
+    "raw_gain_over_global": 0.037698241181462075,
+    "raw_gain_over_shuffle": 0.1504431839749188
+  },
+  "mean_minus_sampled": {
+    "raw_cosine": 0.08108442402323708,
+    "centered_cosine": 0.08188624935673433,
+    "fraction_strictly_positive": 0.8043
+  },
+  "banks": {
+    "mean": {
+      "repo": "MichelNivard/DualEngram-100M-Sentence",
+      "revision": "344419cfdc2b31d51193aa35f52b54dcd46e3080"
+    },
+    "sampled": {
+      "repo": "MichelNivard/DualEngram-100M-Sentence-Sampled",
+      "revision": "9f3669e54ac72dbba7be625ca874d380f7b0f40d"
+    }
+  },
+  "source": {
+    "dataset": "HuggingFaceFW/fineweb-edu",
+    "revision": "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
+    "encoder": "minishlab/potion-base-8M",
+    "encoder_revision": "bf8b056651a2c21b8d2565580b8569da283cab23",
+    "split": "test",
+    "split_seed": 91
+  }
+}

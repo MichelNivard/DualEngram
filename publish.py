@@ -37,6 +37,8 @@ _STEP = {
 _STATS = {
     "dense",
     "token_table",
+    "sentence_table",
+    "learned_rows",
     "seed",
     "batch",
     "accumulation",
@@ -202,6 +204,8 @@ class Publisher:
         if cfg.sentence:
             bank_path = Path(bank_path)
             self.rows = _validate_bank(bank_path, cfg.sentence_dim)
+            if cfg.learned_rows and cfg.learned_rows != self.rows:
+                raise ValueError("Address count and learned sentence table differ")
             target = self.out / "bank.pt"
             if target.is_symlink() or bank_path.resolve() != target.resolve():
                 with tempfile.TemporaryDirectory(dir=self.out) as temp:
@@ -334,6 +338,26 @@ During training the metrics can advance beyond the most recent weights.
 This experimental base model has no instruction tuning. It can repeat
 training text, reproduce biases or invent facts.
 """
+        description = (
+            "a completed sentence as the address and its successor in the same reference\n"
+            "document as the value. The model retrieves an approximate nearest-neighbor\n"
+            "mixture and gates the centered vector into its hidden states."
+        )
+        if cfg["learned_rows"]:
+            kind = "Learned values"
+            description = (
+                "each completed sentence for a cosine search over fixed addresses. "
+                "Eight retrieved indices select trainable vectors. Their softmax-weighted "
+                "mixture goes through a gate after the first Transformer block."
+            )
+            details = (
+                "This model reuses the mean bank's address index. It ignores the stored successor "
+                "embeddings during both training and generation. "
+                f"The {cfg['learned_rows']:,} active rows each have {cfg['sentence_dim']} "
+                "BF16 coordinates in model.safetensors, plus one reserved padding row. "
+                "The vectors start at zero and receive sparse RowRMS updates from the language model loss. "
+                "Mode next reads the learned vectors, off bypasses them and shuffled permutes them."
+            )
         return f"""---
 language:
 - en
@@ -354,9 +378,7 @@ context and GPT-2 tokenization. {token}
 
 The frozen bank holds {self.rows:,} pairs from a separate document split. {details}
 [Model2Vec Potion](https://huggingface.co/minishlab/potion-base-8M) encodes
-a completed sentence as the address and its successor in the same reference
-document as the value. The model retrieves an approximate nearest-neighbor
-mixture and gates the centered vector into its hidden states. Punctuation
+{description} Punctuation
 in an observed token closes a sentence, which can also split abbreviations.
 
 ## Run a short continuation
@@ -369,7 +391,7 @@ python generate.py --model {self.repo or "."} --prompt "The rain had stopped." -
 ```
 
 Add `--mode off` to skip sentence retrieval, or `--mode shuffled` to permute the
-successor vectors. The custom loader reads `model.safetensors`, `config.json`
+value vectors. The custom loader reads `model.safetensors`, `config.json`
 and a tensor-only `bank.pt`. The bank is several gigabytes at full scale.
 Use `--revision` with a Hub commit ID to reproduce an earlier checkpoint.
 
