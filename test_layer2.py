@@ -1,16 +1,58 @@
 """Cross-module checks for the matched two-hour experiments."""
 
 import dataclasses
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import torch
 
 from cached_generation import CachedDecoder
 from generate import load_model
 from network import Config, Model, build_optimizers
 from publish import Publisher
+from train import fraction, regroup, stream
+
+
+class MatchedScheduleTests(unittest.TestCase):
+    def test_schedule(self):
+        steps = 19200
+        start = 12480
+        for i in (0, 179, 180, start, start + 1, steps - 1):
+            self.assertEqual(
+                fraction(i, 0, 6800, steps), fraction(i, 6710, 6720, steps)
+            )
+        self.assertAlmostEqual(fraction(0, 0, 6800, steps), 1 / 180)
+        self.assertEqual(fraction(179, 20, 6800, steps), 1.0)
+        self.assertEqual(fraction(start, 0, 6800, steps), 1.0)
+        self.assertLess(fraction(start + 1, 0, 6800, steps), 1.0)
+        self.assertAlmostEqual(fraction(steps - 1, 0, 6800, steps), 0.1)
+
+    def test_regroup_preserves_ids_and_targets_across_blocks(self):
+        args = SimpleNamespace(batch=2, context=3, read="next", learned=False)
+        parts = [
+            SimpleNamespace(tokens=np.arange(lo, lo + n), next_starts=np.zeros(n))
+            for lo, n in [(0, 23), (36, 34)]
+        ]
+        ref = list(stream(lambda split: iter(parts), None, args))
+        self.assertEqual(len(ref), 8)
+        for factor in (1, 2, 4, 8):
+            digest = hashlib.sha256()
+            raw = stream(lambda split: iter(parts), None, args, digest=digest)
+            batches = list(regroup(raw, factor))
+            self.assertEqual(len(batches), 8 // factor)
+            for i in (0, 1):
+                torch.testing.assert_close(
+                    torch.cat([b[i] for b in batches]), torch.cat([b[i] for b in ref])
+                )
+            expected = hashlib.sha256()
+            for x, y, *_ in ref:
+                expected.update(x.numpy().astype("<u2").tobytes())
+                expected.update(y.numpy().astype("<u2").ravel()[-1:].tobytes())
+            self.assertEqual(expected.digest(), digest.digest())
 
 
 class LayerTwoTests(unittest.TestCase):

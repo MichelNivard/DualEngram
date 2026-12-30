@@ -55,6 +55,11 @@ _STATS = {
     "fast_slots",
     "fast_chunk",
     "expert_lr",
+    "target_steps",
+    "tokens_per_step",
+    "pack_batch",
+    "graph_fast",
+    "fused_rows",
 }
 _BANK = {
     "rows",
@@ -110,7 +115,12 @@ def _metrics(metrics, arm):
     for name in ("data_revision", "encoder_revision"):
         if re.fullmatch(r"[a-f0-9]{40}", stats.get(name) or ""):
             info["stats"][name] = stats[name]
-    for name in ("validation_sha256", "first_batch_sha256", "source_sha256"):
+    for name in (
+        "validation_sha256",
+        "first_batch_sha256",
+        "source_sha256",
+        "training_sha256",
+    ):
         if re.fullmatch(r"[a-f0-9]{64}", stats.get(name) or ""):
             info["stats"][name] = stats[name]
     if re.fullmatch(
@@ -337,6 +347,16 @@ class Publisher:
                         "Use `next` for the full model, `no_fast` or `no_expert` to skip one branch "
                         "and `off` to skip both while keeping token memory active."
                     )
+            settings = stats.get("stats", {})
+            target = settings.get("target_steps")
+            if cfg["token_layer"] == 2 and target:
+                total = target * settings["tokens_per_step"]
+                description += (
+                    f"\n\nTraining targets {target:,} identical optimizer steps ({total:,} tokens) "
+                    "in both arms. Learning rate decay starts at 65% of the token target. "
+                    "The two-hour budget is a safety limit. "
+                    "The earlier time-scheduled trials stopped before their first weight upload."
+                )
             return f"""---
 language:
 - en

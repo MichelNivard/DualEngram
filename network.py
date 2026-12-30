@@ -368,6 +368,8 @@ class RowRMS(torch.optim.Optimizer):
 
     def __init__(self, weight, lr, beta=0.95, eps=1e-8):
         super().__init__([weight], {"lr": lr, "beta": beta, "eps": eps})
+        self.use_fast = False
+        self.fast_active = False
 
     @torch.no_grad()
     def step(self):
@@ -377,6 +379,12 @@ class RowRMS(torch.optim.Optimizer):
             return
         if not p.grad.is_sparse:
             raise RuntimeError("Memory table gradients must stay sparse")
+        if self.use_fast and p.is_cuda:
+            from fast_rows import step_fast
+
+            self.fast_active = step_fast(p, self.state[p], group)
+            if self.fast_active:
+                return
         # Sum duplicate indices before computing the per-row second moment.
         g = p.grad.float().coalesce()
         idx = g.indices()[0]

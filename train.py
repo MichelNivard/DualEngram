@@ -16,7 +16,7 @@ from torch.nn import functional as F
 
 from bank import SentenceBank
 from corpus import EMBED_DIM, POTION_REV, REVISION, CorpusEncoder, batches
-from network import Config, Model, build_optimizers
+from network import Config, Model, RowRMS, build_optimizers
 
 
 def log(**fields):
@@ -237,12 +237,43 @@ class Packed:
             yield x, y, self.features, indices, first
 
 
-def stream(source, bank, args, device=None):
+def stream(source, bank, args, device=None, digest=None):
+    width = args.batch * args.context
     for part in source("train"):
         # Discard only the incomplete final microbatch per preprocessing block.
-        yield from Packed(part, bank, args.read, device, args.learned).chunks(
+        packed = Packed(part, bank, args.read, device, args.learned).chunks(
             args.batch, args.context
         )
+        if digest is None:
+            yield from packed
+            continue
+        # A packed group has 'width' input IDs and one extra final target.
+        # Hash exactly the consumed groups on CPU, without synchronizing CUDA.
+        for i, batch in enumerate(packed):
+            ids = part.tokens[i * width : (i + 1) * width + 1]
+            digest.update(np.asarray(ids, dtype="<u2").tobytes())
+            yield batch
+
+
+def regroup(stream, factor):
+    """Concatenate whole consecutive training batches, preserving packing and order."""
+    if factor == 1:
+        yield from stream
+        return
+    buf = []
+    for batch in stream:
+        if batch[2] is not None or batch[3] is not None:
+            raise ValueError("Regrouping requires no sentence bank")
+        buf.append(batch)
+        if len(buf) == factor:
+            yield (
+                torch.cat([b[0] for b in buf]),
+                torch.cat([b[1] for b in buf]),
+                None,
+                None,
+                None,
+            )
+            buf.clear()
 
 
 def validation_parts(source, args):
@@ -391,6 +422,8 @@ def execute(args):
             model = Model(cfg)
     else:
         model = Model(cfg).to(device)
+    multiplier = (args.micro_batch or args.batch) // args.batch
+    accum = args.accum // multiplier
     stats = dict(
         dense=sum(x.numel() for x in model.dense_parameters()),
         token_table=model.slots.weight.numel() if cfg.token else 0,
@@ -400,8 +433,11 @@ def execute(args):
         seed=args.seed,
         torch=str(torch.__version__),
         data_revision=REVISION,
-        batch=args.batch,
-        accumulation=args.accum,
+        batch=args.batch * multiplier,
+        accumulation=accum,
+        target_steps=args.steps,
+        tokens_per_step=args.batch * args.accum * args.context,
+        pack_batch=args.batch,
         context=cfg.context,
         max_seconds=args.seconds,
         slot_lr=args.slot_lr,
@@ -455,10 +491,20 @@ def execute(args):
                 for v in val
             )
         ).hexdigest()
-    train = iter(stream(source, bank, args, device))
+    digest = hashlib.sha256() if cfg.token_layer == 2 else None
+    train = regroup(stream(source, bank, args, device, digest), multiplier)
     opts = build_optimizers(
         model, muon_lr=args.muon_lr, adam_lr=args.adam_lr, token_lr=args.slot_lr
     )
+    row_opts = [o for o in opts if isinstance(o, RowRMS)]
+    for opt in row_opts:
+        opt.use_fast = args.fused_rows
+    if args.graph_fast:
+        from graph_fast import graph_fast
+
+        stats["graph_fast"] = graph_fast(
+            model.fast, args.batch * multiplier, cfg.context, cfg.width
+        )
     if args.compile and device.type == "cuda":
         model.compile_dense(dynamic=False)
         from torch import _dynamo
@@ -492,7 +538,7 @@ def execute(args):
             for g in opt.param_groups:
                 g["lr"] = g["initial_lr"] * scale
         model.zero_grad(set_to_none=True)
-        for micro in range(args.accum):
+        for micro in range(accum):
             batch = next(train, None)
             if batch is None:
                 log(stage="corpus_exhausted", step=step, discarded_microbatches=micro)
@@ -500,7 +546,7 @@ def execute(args):
             x, y, feat, indices, _first = batch
             if cfg.token_layer == 2 and step == 0 and micro == 0:
                 stats["first_batch_sha256"] = hashlib.sha256(
-                    x.detach().cpu().numpy().astype("<u2").tobytes()
+                    x[: args.batch].detach().cpu().numpy().astype("<u2").tobytes()
                 ).hexdigest()
                 log(
                     stage="input_check",
@@ -510,7 +556,7 @@ def execute(args):
             with torch.autocast(
                 "cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"
             ):
-                loss = model(x, feat, indices, targets=y) / args.accum
+                loss = model(x, feat, indices, targets=y) / accum
             loss.backward()
             loss_total.add_(loss.detach())
         if batch is None:
@@ -519,10 +565,26 @@ def execute(args):
         grad = torch.nn.utils.clip_grad_norm_(dense, 1.0, foreach=True)
         for opt in opts:
             opt.step()
+        if step == 0 and cfg.token_layer == 2:
+            stats["fused_rows"] = all(o.fast_active for o in row_opts)
+            log(
+                stage="optimizer",
+                fused_rows=stats["fused_rows"],
+                graph_fast=stats.get("graph_fast", False),
+            )
         step += 1
         tokens += step_size
         done = step == args.steps or elapsed() - base >= budget
-        if step in (1, 5, 20) or step % 50 == 0 or done or tokens >= next_val:
+        at_decay = bool(args.steps and step == math.ceil(args.steps * 0.65))
+        if (
+            step in (1, 5, 20)
+            or step % 50 == 0
+            or done
+            or tokens >= next_val
+            or at_decay
+        ):
+            if digest is not None:
+                stats["training_sha256"] = digest.hexdigest()
             train_nll = loss_total.item() / (step - last_step)
             if not math.isfinite(train_nll) or not math.isfinite(grad.item()):
                 raise RuntimeError(f"Unstable loss/gradient at {step}")
@@ -553,7 +615,7 @@ def execute(args):
             last_tokens, last_step, since = tokens, step, t
             loss_total.zero_()
         if (
-            (tokens >= next_val or step == 25)
+            (tokens >= next_val or step == 25 or at_decay)
             and not done
             and elapsed() - base < budget - 20
         ):
@@ -620,6 +682,14 @@ def parse(argv=None):
     p.add_argument("--seconds", type=int, default=7200)
     p.add_argument("--reserve", type=int, default=360)
     p.add_argument("--steps", type=int, default=0)
+    p.add_argument(
+        "--micro-batch",
+        type=int,
+        default=0,
+        help="Merge consecutive packed batches for training only",
+    )
+    p.add_argument("--fused-rows", action="store_true")
+    p.add_argument("--graph-fast", action="store_true")
     p.add_argument("--workers", type=int, default=5)
     p.add_argument("--slots", type=int, default=2_500_000)
     p.add_argument("--val-tokens", type=int, default=1048576)
@@ -636,6 +706,10 @@ def parse(argv=None):
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--fixture", action="store_true")
     a = p.parse_args(argv)
+    if a.graph_fast and not a.model_e:
+        p.error("--graph-fast requires --model-e")
+    if a.steps < 0 or a.micro_batch < 0:
+        p.error("Expected nonnegative step count and microbatch")
     if (a.layer2 or a.model_e) and a.arm != "token":
         p.error("--layer2 and --model-e require --arm token")
     if a.learned and (a.read != "next" or a.strategy != "mean"):
@@ -663,6 +737,15 @@ def parse(argv=None):
         a.steps = a.steps or 3
     if a.fixture and not a.smoke:
         p.error("--fixture requires --smoke")
+    if a.micro_batch and (
+        a.batch <= 0
+        or a.micro_batch % a.batch
+        or a.batch * a.accum % a.micro_batch
+        or not (a.layer2 or a.model_e)
+    ):
+        p.error(
+            "Microbatch must combine whole packed groups and divide the optimizer batch"
+        )
     if (
         min(
             a.slots, a.val_tokens, a.batch, a.accum, a.context, a.chunk, a.eval_interval

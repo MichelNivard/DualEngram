@@ -72,7 +72,100 @@ def reports():
     }
 
 
+def fixed():
+    data = reports()
+    for name, run in data.items():
+        extra = name == c.EXTRA
+        run["stats"].update(
+            target_steps=3000,
+            batch=8 if extra else 16,
+            accumulation=16 if extra else 8,
+            adam_lr=0.003,
+            muon_lr=0.012,
+            slot_lr=0.003,
+        )
+        run.update(tokens=3000 * 131072, step=3000)
+        run["history"] = [
+            {"step": step, "tokens": step * 131072, "lr_fraction": lr}
+            for step, lr in (
+                (1, 0.005556),
+                (180, 1),
+                (1951, 1),
+                (2476, 0.55),
+                (3000, 0.100002),
+            )
+        ]
+        for r in run["evaluations"]:
+            if r["n"] == 1_048_576:
+                r.update(tokens=run["tokens"], step=3000)
+    return data
+
+
 class ComparisonTests(unittest.TestCase):
+    def test_equal_step_schedule(self):
+        panel = c.prepare(fixed())
+        self.assertEqual(panel.step_tokens, 131072)
+        self.assertEqual(panel.target_tokens, 393216000)
+        self.assertEqual(panel.warmup, 180)
+        self.assertFalse(panel.short)
+        text = c.markdown(panel)
+        self.assertIn("180-step linear warmup", text)
+        self.assertIn("same warmup and cooldown", text)
+        self.assertIn("Both models reached 393,216,000", text)
+        self.assertIn("1,048,576 held-out tokens", text)
+        self.assertIn("+1.000 perplexity (+4.00%)", text)
+        self.assertIn("+0.03922 nats", text)
+        figure = c.draw(panel)
+        figure.canvas.draw()
+        notes = " ".join(t.get_text() for t in figure.texts)
+        self.assertIn("Final ΔNLL is +0.03922", notes)
+        self.assertIn("Shading marks cooldown", notes)
+        for claim in ("can differ", "follows elapsed time"):
+            self.assertNotIn(claim, notes + text)
+
+    def test_schedule_mismatch(self):
+        for mutate in (
+            lambda r: r["stats"].update(target_steps=3100),
+            lambda r: r["stats"].pop("target_steps"),
+            lambda r: r["stats"].update(target_steps=3000.0),
+            lambda r: r["stats"].update(batch=4),
+            lambda r: r["stats"].update(muon_lr=0.013),
+            lambda r: r["stats"].update(training_sha256="b" * 64),
+            lambda r: r["history"][3].update(lr_fraction=0.6),
+            lambda r: r.update(step=2999),
+            lambda r: r["evaluations"][0].update(step=24),
+        ):
+            data = fixed()
+            mutate(data[c.EXTRA])
+            with self.assertRaises(ValueError):
+                c.prepare(data)
+
+    def test_short_final_and_input_prefix_mismatch(self):
+        data = fixed()
+        early = data[c.BASE]
+        early.update(step=2999, tokens=2999 * 131072)
+        early["history"].pop()
+        early["evaluations"][-1].update(step=2999, tokens=2999 * 131072)
+        panel = c.prepare(data)
+        self.assertEqual(panel.short, [c.BASE])
+        self.assertIn("Stopped early", c.markdown(panel))
+
+        def terminal(panel):
+            return next(
+                row
+                for row in c.records(panel)
+                if row["phase"] == "final"
+                and row["mode"] == "next"
+                and row["model"] == c.EXTRA
+            )
+
+        self.assertNotIn("nll_delta", terminal(panel))
+        data = fixed()
+        data[c.BASE]["evaluations"][-1].update(n=10000, starts=350)
+        panel = c.prepare(data)
+        self.assertNotIn("ppl_pct", terminal(panel))
+        self.assertIn("validation lengths differ", c.markdown(panel))
+
     def test_interim_final_and_ablations(self):
         panel = c.prepare(reports())
         self.assertEqual(len(panel.matched), 3)

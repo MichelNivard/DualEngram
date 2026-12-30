@@ -32,7 +32,10 @@ if triton is not None:
         pid = tl.program_id(0)
         row = pid // TILES
         col = (pid % TILES) * TILE + tl.arange(0, TILE)
-        x = tl.load(X + row * V + col, mask=col < V, other=-float("inf")).to(tl.float32)
+        # 64k-token microbatches at 50,304 logits exceed signed 32-bit offsets.
+        x = tl.load(
+            X + row.to(tl.int64) * V + col, mask=col < V, other=-float("inf")
+        ).to(tl.float32)
         m = tl.max(x, axis=0)
         # A tile can consist entirely of masked-out logits.
         safe = tl.where(m == -float("inf"), 0.0, m)
@@ -55,7 +58,7 @@ if triton is not None:
         pid = tl.program_id(0)
         row = pid // TILES
         col = (pid % TILES) * TILE + tl.arange(0, TILE)
-        off = row * V + col
+        off = row.to(tl.int64) * V + col
         x = tl.load(X + off, mask=col < V, other=-float("inf")).to(tl.float32)
         y = tl.load(Y + row)
         p = tl.exp((x - tl.load(Max + row)) - tl.load(LogSum + row))
@@ -142,7 +145,7 @@ def training_loss(logits, targets):
         and logits.dtype == torch.bfloat16
         and logits.ndim == 2
         and logits.shape[1] >= 2
-        and 0 < logits.numel() < 2**31 - _TILE
+        and 0 < logits.shape[0] * triton.cdiv(logits.shape[1], _TILE) < 2**31
         and logits.is_contiguous()
         and targets.dtype == torch.long
         and targets.is_contiguous()

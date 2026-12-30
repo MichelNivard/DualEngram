@@ -17,6 +17,8 @@ FILES = [
     "network.py",
     "expert_memory.py",
     "fast_memory.py",
+    "fast_rows.py",
+    "graph_fast.py",
     "fast_loss.py",
     "bank.py",
     "publish.py",
@@ -97,7 +99,28 @@ def main():
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--layer2", action="store_true")
     p.add_argument("--model-e", action="store_true")
+    p.add_argument(
+        "--steps",
+        type=int,
+        default=0,
+        help="Common training step target. Time is still capped.",
+    )
+    p.add_argument("--micro-batch", type=int, choices=[16, 32, 64, 128], default=16)
+    p.add_argument("--fused-rows", action="store_true")
+    p.add_argument("--graph-fast", action="store_true")
+    p.add_argument(
+        "--restart-revision",
+        help="Exact prior public revision with only interrupted metrics and no weights",
+    )
     args = p.parse_args()
+    if args.steps < 0:
+        p.error("Expected a nonnegative step count")
+    if (args.steps or args.fused_rows or args.micro_batch != 16) and not (
+        args.model_e or args.layer2
+    ):
+        p.error("These settings require the layer-2 experiments")
+    if args.graph_fast and not args.model_e:
+        p.error("Only Model E has fast document memory")
     if (args.layer2 or args.model_e) and args.arm != "token":
         p.error("--layer2 and --model-e require --arm token")
     no_sentence = args.arm in ("plain", "token")
@@ -146,6 +169,17 @@ def main():
         cmd += ["--model-e"]
     elif args.layer2:
         cmd += ["--layer2"]
+    if args.steps:
+        cmd += ["--steps", str(args.steps)]
+        print(
+            f"Common target {args.steps} steps / {args.steps * 131072:,} tokens, microbatch {args.micro_batch}"
+        )
+    if args.micro_batch != 16:
+        cmd += ["--micro-batch", str(args.micro_batch)]
+    if args.fused_rows:
+        cmd += ["--fused-rows"]
+    if args.graph_fast:
+        cmd += ["--graph-fast"]
     if args.learned:
         cmd += ["--learned"]
     if args.reference_bucket:
@@ -181,7 +215,18 @@ def main():
     dest = api.model_info(args.repo, files_metadata=True)
     if dest.private or not dest.id.startswith(user + "/") or dest.id != args.repo:
         p.error("Expected your own public destination")
-    if any(f.rfilename in ("model.safetensors", "metrics.json") for f in dest.siblings):
+    names = {f.rfilename for f in dest.siblings}
+    if args.restart_revision:
+        if (
+            not args.steps
+            or dest.sha != args.restart_revision
+            or names - {"metrics.json", ".gitattributes"}
+            or "metrics.json" not in names
+        ):
+            p.error(
+                "Restart requires the exact metrics-only revision without any weights"
+            )
+    elif names & {"model.safetensors", "metrics.json"}:
         p.error("Use a fresh destination to avoid overwriting a previous run")
     existing = next((f for f in dest.siblings if f.rfilename == "bank.pt"), None)
     if existing is not None and not args.bank_repo:
@@ -213,6 +258,8 @@ def main():
     )
     if args.model_e or args.layer2:
         title += "-e" if args.model_e else "-l2"
+        if args.steps:
+            title += f"-s{args.steps}"
     if any(
         (getattr(job, "labels", {}) or {}).get("name") == title
         for job in api.list_jobs(status=["RUNNING", "SCHEDULING"])

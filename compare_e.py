@@ -75,10 +75,82 @@ class Panel:
     reports: dict
     interim: dict
     finals: dict
+    target_steps: int = 0
+    step_tokens: int = 0
 
     @property
     def matched(self):
         return sorted(self.interim[BASE].keys() & self.interim[EXTRA].keys())
+
+    @property
+    def target_tokens(self):
+        return self.target_steps * self.step_tokens
+
+    @property
+    def warmup(self):
+        return min(180, max(1, self.target_steps // 12))
+
+    @property
+    def short(self):
+        """A job can reach its wall-clock cap before its planned step count."""
+        return [
+            name
+            for name, end in self.finals.items()
+            if end and end["next"]["tokens"] < self.target_tokens
+        ]
+
+
+def _check_schedule(panel):
+    """Audit the shared optimizer schedule without importing torch or train.py."""
+    active = [r for r in panel.reports.values() if r]
+    if not active:
+        return
+    targets = [r["stats"].get("target_steps", 0) for r in active]
+    if any(type(t) is not int or t < 0 for t in targets) or len(set(targets)) != 1:
+        raise ValueError("Invalid or different target_steps across runs")
+    panel.target_steps = targets[0]
+    if not panel.target_steps:
+        return
+    if len({r["tokens"] for r in active}) == 1 and len(
+        {r["stats"].get("training_sha256") for r in active}
+    ) != 1:
+        raise ValueError("Different training streams at equal token counts")
+    # Microbatch and accumulation can trade off while tokens per update stay fixed.
+    for field in ("seed", "data_revision", "muon_lr", "adam_lr", "slot_lr"):
+        if len({r["stats"].get(field) for r in active}) != 1:
+            raise ValueError(f"Different {field} across runs")
+    for report in active:
+        stats = report["stats"]
+        size = math.prod(
+            compare._positive(stats.get(k), k)
+            for k in ("batch", "accumulation", "context")
+        )
+        if panel.step_tokens and size != panel.step_tokens:
+            raise ValueError("Different token counts per optimizer step")
+        panel.step_tokens = size
+        history = report.get("history", [])
+        for row in [report, *report["evaluations"], *history]:
+            t = row["tokens"]
+            if (
+                type(t) is not int
+                or not 0 <= t <= panel.target_tokens
+                or t % size
+                or row.get("step", t // size) != t // size
+            ):
+                raise ValueError("Step and token counts disagree with the schedule")
+        # train.py computes fraction() before each step and logs the completed
+        # step number. The publisher preserves six decimal places.
+        for row in history:
+            if row.get("lr_fraction") is None:
+                continue
+            step = row["tokens"] // size
+            progress = (step - 1) / panel.target_steps
+            phase = max(0, (progress - 0.65) / 0.35)
+            expected = min(1, step / panel.warmup) * (
+                0.55 + 0.45 * math.cos(math.pi * phase)
+            )
+            if not math.isclose(row["lr_fraction"], expected, abs_tol=1e-6):
+                raise ValueError(f"Unexpected learning rate at step {step}")
 
 
 def prepare(reports):
@@ -133,7 +205,9 @@ def prepare(reports):
                 raise ValueError(f"Conflicting evaluations for {name} at {t} tokens")
         if is_final and "next" not in finals[name]:
             raise ValueError("Missing normal final evaluation")
-    return Panel(reports, interim, finals)
+    panel = Panel(reports, interim, finals)
+    _check_schedule(panel)
+    return panel
 
 
 def _record(phase, name, mode, row, ref=None, source=BASE):
@@ -166,6 +240,8 @@ def records(panel):
             if row:
                 source = BASE if mode == "next" else EXTRA
                 ref = panel.finals[source].get("next") if name == EXTRA else None
+                if source == BASE and panel.short:
+                    ref = None
                 yield _record("final", name, mode, row, ref, source)
 
 
@@ -179,13 +255,14 @@ def _delta(row):
 
 def _table(rows):
     lines = [
-        "| Model | Train tokens | Eval tokens | NLL | PPL | ΔPPL | Accuracy | First NLL |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| Model | Train tokens | Eval tokens | NLL | ΔNLL | PPL | ΔPPL | Accuracy | First NLL |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for row in rows:
         label = LABELS[row["model"]] if row["mode"] == "next" else MODES[row["mode"]]
         lines.append(
             f"| {label} | {row['tokens']:,} | {row['n']:,} | {row['nll']:.5f} | "
+            f"{_fmt(row.get('nll_delta'), '+.5f')} | "
             f"{row['ppl']:.3f} | {_delta(row)} | {_fmt(row.get('accuracy'), '.2%')} | "
             f"{_fmt(row.get('first_nll'), '.5f')} |"
         )
@@ -200,6 +277,18 @@ def markdown(panel, figure=False):
             "Both models use the same token Engram in block 2. Model E adds shared persistent "
             "experts and fast document memory. The scores below come from one run per model."
         ),
+    ]
+    if panel.target_steps:
+        lines += [
+            "",
+            (
+                f"The training plan starts at step 0 and targets {panel.target_steps:,} updates "
+                f"of {panel.step_tokens:,} tokens each ({panel.target_tokens:,} training tokens). "
+                f"The step schedule uses a {panel.warmup:,}-step linear warmup, a plateau through "
+                "65% of training and a cosine cooldown toward 10% of the peak rate over the last 35%."
+            ),
+        ]
+    lines += [
         "",
         "| Model | Report | Training tokens | Elapsed seconds | Budget seconds | Tokens/s | Peak GB |",
         "|---|---|---:|---:|---:|---:|---:|",
@@ -208,6 +297,8 @@ def markdown(panel, figure=False):
         state = (
             "Final" if panel.finals[name] else "Progress" if r else "Awaiting metrics"
         )
+        if name in panel.short:
+            state = "Stopped early"
         peak = r["peak_bytes"] / 1e9 if r.get("peak_bytes") else r.get("peak_gb")
         rate = r["tokens"] / r["elapsed_s"] if r.get("elapsed_s") else None
         lines.append(
@@ -230,11 +321,11 @@ def markdown(panel, figure=False):
         "",
         (
             "Negative log likelihood (NLL) is in nats per token. First NLL covers tokens "
-            "immediately after sentence boundaries. Negative ΔPPL means lower perplexity "
-            "than Token L2 on the same held-out prefix."
+            "immediately after sentence boundaries. Negative ΔNLL and ΔPPL favor Model E "
+            "over Token L2 on the same held-out prefix."
         ),
         "",
-        "## Latest shared training point",
+        "## Latest shared interim evaluation",
         "",
     ]
     rows = list(records(panel))
@@ -245,11 +336,16 @@ def markdown(panel, figure=False):
             for r in rows
             if r["phase"] == "interim" and (r["tokens"], r["n"]) == common[-1]
         )
+        schedule_note = (
+            "Both runs use the same warmup and cooldown at the same token counts."
+            if panel.target_steps
+            else "Learning rates can differ at equal exposure because the cooldown follows elapsed time."
+        )
         lines += [
             "",
             (
                 f"Matched {len(common)} evaluations exactly by training tokens and held-out length. "
-                "Learning rates can differ at equal exposure because the cooldown follows elapsed time."
+                f"{schedule_note}"
             ),
         ]
     else:
@@ -258,13 +354,30 @@ def markdown(panel, figure=False):
     normal = [r for r in rows if r["phase"] == "final" and r["mode"] == "next"]
     if normal:
         lines += _table(normal)
-        lines += [
-            "",
-            (
+        if panel.short:
+            note = "A run ended before the target. The terminal comparison is withheld."
+        elif len(normal) < 2:
+            note = "Waiting for the other final checkpoint."
+        elif "nll_delta" not in normal[1]:
+            note = (
+                "Final validation lengths differ. The terminal comparison is withheld."
+            )
+        elif panel.target_steps:
+            control, full = normal
+            note = (
+                f"Both models reached {panel.target_tokens:,} training tokens and were evaluated on "
+                f"{full['n']:,} held-out tokens. Model E minus Token L2 gives "
+                f"{full['nll_delta']:+.5f} nats per token and "
+                f"{full['ppl'] - control['ppl']:+.3f} perplexity ({_delta(full)})."
+            )
+            if "accuracy_pp" in full:
+                note += f" Top-1 accuracy changed by {full['accuracy_pp']:+.3f} percentage points."
+        else:
+            note = (
                 "Training totals can differ under the time limit. Compare scores within each table. "
                 "Final evaluations use a separate held-out prefix length."
-            ),
-        ]
+            )
+        lines += ["", note]
     else:
         lines += ["No final scores available yet."]
     ablations = [r for r in rows if r["mode"] != "next"]
@@ -352,7 +465,7 @@ def draw(panel, minimum=None):
     scale, unit = (1e9, "billions") if end >= 1e9 else (1e6, "millions")
     for i, (x, y, title) in enumerate(
         (
-            (0.079, 0.515, "Loss by training exposure"),
+            (0.079, 0.515, "Validation loss by training tokens"),
             (0.562, 0.515, "Loss by elapsed time"),
             (0.079, 0.146, "Model E perplexity change at equal exposure"),
         )
@@ -365,6 +478,14 @@ def draw(panel, minimum=None):
         )
         axes.append(ax)
         ax.set_axisbelow(True)
+        if panel.target_steps and i != 1 and end > 0.65 * panel.target_tokens:
+            ax.axvspan(
+                0.65 * panel.target_tokens / scale,
+                end / scale,
+                color="#EDF3F8",
+                linewidth=0,
+                zorder=-1,
+            )
         ax.grid(axis="y", color=rule, linewidth=1)
         ax.tick_params(axis="both", colors=muted, labelsize=10, length=0, pad=5)
         for spine in ax.spines.values():
@@ -481,23 +602,43 @@ def draw(panel, minimum=None):
     matched = {BASE: curves[BASE][last], EXTRA: paired[-1]} if paired else {}
     summary(0.434, "Latest shared checkpoint", matched)
     summary(
-        0.254, "Final checkpoints" if final else "Latest per model", final or latest
+        0.254,
+        "Stopped before target"
+        if panel.short
+        else "Final checkpoints"
+        if final
+        else "Latest per model",
+        final or latest,
     )
     divider(0.082)
+    if panel.target_steps:
+        note = (
+            f"Target of {panel.target_tokens:,} tokens. Warmup over {panel.warmup:,} steps. "
+            "Cosine cooldown over the final 35% of steps."
+        )
+        if end > 0.65 * panel.target_tokens:
+            note += " Shading marks cooldown."
+    else:
+        note = "Matched points share training token counts. The learning rate follows elapsed time."
     label(
         0.045,
         0.055,
-        "Negative ΔPPL favors Model E. Matched points share training token counts. "
-        "The learning rate follows elapsed time.",
+        "Negative ΔPPL favors Model E. " + note,
         10.9,
     )
     sizes = {r["n"] for r in final.values()}
-    caption = (
-        "Final scores use "
-        + f"{next(iter(sizes)):,} held-out tokens. Training totals can differ."
-        if len(sizes) == 1
-        else "Curves show interim evaluations only. Lines connect observed scores."
-    )
+    if len(sizes) == 1:
+        caption = f"Final scores use {next(iter(sizes)):,} held-out tokens."
+        if not panel.target_steps:
+            caption += " Training totals can differ."
+        elif len(final) == 2 and not panel.short:
+            caption += (
+                f" Final ΔNLL is {final[EXTRA]['nll_delta']:+.5f} nats per token."
+            )
+    elif sizes:
+        caption = "Final validation sizes differ. No paired endpoint score."
+    else:
+        caption = "Curves show interim evaluations only. Lines connect observed scores."
     label(0.045, 0.025, caption + " Elapsed time includes setup and validation.", 10.9)
     return fig
 
