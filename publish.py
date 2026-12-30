@@ -90,7 +90,7 @@ def _metrics(metrics, arm):
     info["arm"] = arm
     stats = metrics.get("stats", {})
     info["stats"] = _numbers(stats, _STATS)
-    if "bank" in stats:
+    if "bank" in stats and arm in {"sentence", "both"}:
         info["stats"]["bank"] = _numbers(stats["bank"], _BANK)
         bank = stats["bank"]
         if bank.get("strategy") in ("mean", "sampled"):
@@ -108,7 +108,9 @@ def _metrics(metrics, arm):
     info["evaluations"] = []
     for row in metrics.get("evaluations", []):
         entry = _numbers(row, _EVAL)
-        if row.get("mode") in ("next", "off", "shuffled", "key", "mean"):
+        if row.get("mode") in ("next", "off", "shuffled", "key", "mean") or (
+            arm == "plain" and row.get("mode") == "plain"
+        ):
             entry["mode"] = row["mode"]
         info["evaluations"].append(entry)
     info["history"] = [_numbers(row, _STEP) for row in metrics.get("history", [])]
@@ -167,13 +169,14 @@ class Publisher:
         out: Path,
         arm: str,
         cfg: Config,
-        bank_path: Path,
+        bank_path: Path | None,
         revision: str,
     ):
         if (
-            arm not in {"sentence", "both"}
-            or not cfg.sentence
-            or cfg.token != (arm == "both")
+            arm not in {"sentence", "both", "plain", "token"}
+            or cfg.sentence != (arm in {"sentence", "both"})
+            or cfg.token != (arm in {"token", "both"})
+            or cfg.sentence != (bank_path is not None)
         ):
             raise ValueError("Arm and model memory switches differ")
         self.config = asdict(cfg)
@@ -195,24 +198,27 @@ class Publisher:
         self._pending = None
         self._committed_bank = False
         self._closed = False
-        bank_path = Path(bank_path)
-        self.rows = _validate_bank(bank_path, cfg.sentence_dim)
-        target = self.out / "bank.pt"
-        if target.is_symlink() or bank_path.resolve() != target.resolve():
-            with tempfile.TemporaryDirectory(dir=self.out) as temp:
-                fresh = Path(temp) / "bank.pt"
-                shutil.copyfile(bank_path, fresh)
-                os.replace(fresh, target)
+        self.rows = 0
+        if cfg.sentence:
+            bank_path = Path(bank_path)
+            self.rows = _validate_bank(bank_path, cfg.sentence_dim)
+            target = self.out / "bank.pt"
+            if target.is_symlink() or bank_path.resolve() != target.resolve():
+                with tempfile.TemporaryDirectory(dir=self.out) as temp:
+                    fresh = Path(temp) / "bank.pt"
+                    shutil.copyfile(bank_path, fresh)
+                    os.replace(fresh, target)
         if self.repo:
             from huggingface_hub import HfApi
 
             self._api = HfApi(endpoint="https://huggingface.co")
-            self._pending = self._pool.submit(self._bank_once)
+            if cfg.sentence:
+                self._pending = self._pool.submit(self._bank_once)
 
     def _commit(self, files, message):
         from huggingface_hub import CommitOperationAdd
 
-        if not set(files).issubset(_FILES):
+        if not set(files).issubset(_FILES if self.config["sentence"] else _WEIGHTS):
             raise ValueError("Unexpected publication file")
         paths = {f: self.out / f for f in files}
         if any(p.is_symlink() or not p.is_file() for p in paths.values()):
@@ -238,7 +244,7 @@ class Publisher:
         _retry(upload)
 
     def _bank_once(self):
-        if self.repo and not self._committed_bank:
+        if self.config["sentence"] and self.repo and not self._committed_bank:
             self._commit(("bank.pt",), "Add frozen sentence memory")
             self._committed_bank = True
 
@@ -276,6 +282,58 @@ class Publisher:
             if isinstance(step, int) and isinstance(tokens, int)
             else ""
         )
+        if self.arm in {"plain", "token"}:
+            title = "Plain Transformer baseline"
+            description = (
+                "Both token and sentence memory are disabled\n"
+                "throughout training and generation. This provides a baseline for measuring\n"
+                "the effect of training with memory."
+            )
+            extra = ""
+            if self.arm == "token":
+                title = "Token memory only"
+                elements = (2 * cfg["buckets"] + 1) * cfg["token_dim"]
+                description = (
+                    f"{token}\n"
+                    f"Including the reserved padding row, this table contains {elements:,} BF16 values\n"
+                    f"({2 * elements:,} bytes) inside `model.safetensors`. Sentence memory is disabled\n"
+                    "throughout training and generation. Evaluation mode `off` leaves the token table active."
+                )
+                extra = " --mode off"
+            return f"""---
+language:
+- en
+datasets:
+- HuggingFaceFW/fineweb-edu
+tags:
+- causal-lm
+- pytorch
+---
+
+# DualEngram · {title}
+
+{phase} research checkpoint{progress}. This baseline learns next-token prediction
+on [FineWeb-Edu sample-10BT](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu).
+It uses {cfg["depth"]} Transformer blocks, width {cfg["width"]}, a {cfg["context"]}-token
+context and GPT-2 tokenization. {description}
+
+## Run a short continuation
+
+Install the dependencies from the [training code](https://github.com/MichelNivard/DualEngram/tree/{self.revision}).
+The generation script needs only `config.json` and `model.safetensors` from this repository.
+
+```bash
+python generate.py --model {self.repo or "."} --prompt "The rain had stopped." --max-new-tokens 40{extra}
+```
+
+## Evaluation and limitations
+
+Compare [training metrics](./metrics.json) at matched token counts across the
+[experiment collection](https://huggingface.co/collections/MichelNivard/dualengram-100m).
+During training the metrics can advance beyond the most recent weights.
+This experimental base model has no instruction tuning. It can repeat
+training text, reproduce biases or invent facts.
+"""
         return f"""---
 language:
 - en

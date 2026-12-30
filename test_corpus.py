@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pyarrow as pa
@@ -26,6 +27,38 @@ class CorpusTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.encoder = CorpusEncoder(model=MockEncoder())
+
+    def test_plain_no_encoder(self):
+        docs = ["Thé 🌤! Wait... 🦖?", "x=3.14. More? 😁", "tail", "", "a<|endoftext|>b"]
+        expected = self.encoder.encode_docs(docs)
+        with patch("corpus._load_potion", side_effect=AssertionError("Potion accessed")), \
+                patch.object(self.encoder.codec, "decode_single_token_bytes",
+                             side_effect=AssertionError("Token decoding")):
+            plain = CorpusEncoder(plain=True)
+            self.assertIsNone(plain.model)
+            np.testing.assert_array_equal(plain.is_boundary, self.encoder.is_boundary)
+            for b in (plain.encode_docs(docs), plain.encode_tokens(expected.tokens)):
+                for name in ("tokens", "boundaries", "doc_starts", "sentence_starts", "next_starts"):
+                    np.testing.assert_array_equal(getattr(b, name), getattr(expected, name))
+                self.assertEqual(b.embeddings.shape, (0, 256))
+                self.assertTrue((b.sentence_ids == -1).all())
+                self.assertEqual([x.shape for x in b.pairs()], [(0, 256), (0, 256)])
+
+    def test_plain_same_split_order_and_targets(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "plain.parquet"
+            docs = [f"Record {i}. More? Yes!" for i in range(500)]
+            pq.write_table(pa.table({"text": docs}), src, row_group_size=17)
+            opts = dict(paths=[src], target_tokens=100)
+            plain = CorpusEncoder(plain=True)
+            for split in ("train", "test", "memory"):
+                normal = list(batches(split, encoder=self.encoder, **opts))
+                baseline = list(batches(split, encoder=plain, workers=2, **opts))
+                self.assertEqual(len(normal), len(baseline))
+                for x, y in zip(normal, baseline):
+                    np.testing.assert_array_equal(x.tokens[:-1], y.tokens[:-1])
+                    np.testing.assert_array_equal(x.tokens[1:], y.tokens[1:])
+                    np.testing.assert_array_equal(x.next_starts, y.next_starts)
 
     def test_exact_alignment(self):
         b = self.encoder.encode_docs(["A. B! C? tail", "no end", "D. E."])

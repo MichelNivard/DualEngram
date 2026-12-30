@@ -1,11 +1,12 @@
 # DualEngram 100M
 
-Does a small language model benefit more from the **average continuation** of similar sentences or from **one actual continuation** per cluster? We cross this choice with a second factor, a trainable memory of local token sequences. All four models share a 101M-parameter decoder architecture, starting seed, text order and held-out examples.
+Does a small language model benefit more from the **average continuation** of similar sentences or from **one actual continuation** per cluster? We cross this choice with a second factor, a trainable memory of local token sequences. The same comparison includes a plain Transformer and a token-only control. All six models share a 101M-parameter decoder architecture, starting seed, text order and held-out examples.
 
 [Hugging Face collection](https://huggingface.co/collections/MichelNivard/dualengram-100m) · [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) · [Sentence encoder](https://huggingface.co/minishlab/potion-base-8M)
 
-| Frozen sentence memory | Sentence only | Sentence and token memory |
+| Frozen sentence memory | No token memory | With token memory |
 | --- | --- | --- |
+| None | [Plain](https://huggingface.co/MichelNivard/DualEngram-100M-Plain) | [Token](https://huggingface.co/MichelNivard/DualEngram-100M-Token) |
 | Mean key and mean successor per cluster | [Sentence](https://huggingface.co/MichelNivard/DualEngram-100M-Sentence) | [Both](https://huggingface.co/MichelNivard/DualEngram-100M-Both) |
 | One real sentence and its successor per cluster | [Sentence-Sampled](https://huggingface.co/MichelNivard/DualEngram-100M-Sentence-Sampled) | [Both-Sampled](https://huggingface.co/MichelNivard/DualEngram-100M-Both-Sampled) |
 
@@ -24,11 +25,11 @@ The bank contains up to 1.28 billion frozen FP16 scalar values (2.56 GB) plus co
 - Use 11 blocks at width 704, 11 heads, 1,024-token windows, rotary embeddings, QK normalization, squared ReLU, tied output weights and BF16 autocast. Batched Muon handles the block matrices with independent Q, K and V updates. Fused AdamW handles embeddings and gates.
 - For lookup, cluster the **stored keys** into pages of at most 256 rows with another spherical k-means index. Probe eight pages, rerank their keys by cosine and blend the best eight successors at temperature 0.07. Center this vector and gate it into the residual stream after block one. The index is separate from the product quantizer used to construct the banks.
 - A GPT-2 token containing a period, exclamation point or question mark closes a sentence immediately. This can split decimals and abbreviations. The resulting read first affects logits predicting the following token. The next document resets memory. Packed causal attention can see earlier documents in its window. Sentence memory can carry information from earlier in the same document beyond the window.
-- The dual models also use signed hashed bigram and trigram lookups with 5,242,880 rows per order and 128 BF16 channels. The input gate mixes their concatenation with the token embedding. A sparse optimizer combines duplicate indices and updates one second moment per touched row. This is a simplified n-gram Engram. Its table, including a fixed padding row, has 1,342,177,408 elements (2.68 GB). Dense trainable counts are 101,016,257 for sentence-only and 101,197,186 for dual.
+- The token-only and dual models use signed hashed bigram and trigram lookups with 5,242,880 rows per order and 128 BF16 channels. The input gate mixes their concatenation with the token embedding. A sparse optimizer combines duplicate indices and updates one second moment per touched row. This is a simplified n-gram Engram. Its table, including a fixed padding row, has 1,342,177,408 elements (2.68 GB). The plain backbone has 100,835,328 trainable parameters. Each memory gate adds 180,929 dense parameters.
 
 ## Run and compare
 
-Install PyTorch for your device, then run these commands once the Hub models contain `model.safetensors`, `config.json` and `bank.pt`.
+Use Python 3.12 and install PyTorch for your device, then run these commands once the Hub models contain `model.safetensors`, `config.json` and, for the four models with sentence memory, `bank.pt`.
 
 ```bash
 python -m pip install -r requirements.txt
@@ -37,7 +38,7 @@ python generate.py --model MichelNivard/DualEngram-100M-Both-Sampled --prompt "I
 python compare.py --csv comparison.csv
 ```
 
-All four train with `--read next`. At inference, `--mode off` zeros the sentence branch, `shuffled` permutes successor rows and `key` reads the addresses. The diagnostic `--mode mean` uses coarse page means and skips reranking. This last approximation is independent of the two bank designs. These interventions measure reliance on sentence memory with fixed weights. All four models trained with access to sentence memory.
+The four models with sentence memory train with `--read next`. At inference, `--mode off` zeros the sentence branch, `shuffled` permutes successor rows and `key` reads the addresses. The diagnostic `--mode mean` uses coarse page means and skips reranking. This last approximation is independent of the two bank designs. These interventions measure reliance on sentence memory with fixed weights. The independently trained Plain and Token controls omit sentence memory throughout, including the sentence encoder.
 
 The H200 time limit includes environment setup and publication. The loop reserves six minutes for evaluation and the last upload. Training uses 131,072 tokens per step across eight microbatches. Intermediate validation uses a fixed 131,072-token prefix at step 25 and then every 100,663,296 training tokens. Final evaluation uses 1,048,576 tokens per retrieval mode, including separate losses on the first token following sentence boundaries. Compare the latest common intermediate evaluation for equal training exposure. The timed final checkpoints can have different token counts and the learning rate decays with elapsed time. Each condition uses one seed.
 
@@ -51,7 +52,7 @@ python train.py --arm both --smoke --fixture --out smoke
 python train.py --arm sentence --smoke --out real-data-smoke
 ```
 
-For a full experiment, sign in with `hf auth login`, create a private staging bucket and four empty public model repositories. Replace `OWNER` and the names below. Commands are dry runs until you append `--submit` to each job. Wait for each stage to complete before starting the next. The fit, worker and reduction jobs use CPU Upgrade. Temporary shards require about 83 GB of staging space. Keep the codebook and final aggregate for reproducibility.
+For a full experiment, sign in with `hf auth login`, create a private staging bucket and six empty public model repositories. Replace `OWNER` and the names below. Commands are dry runs until you append `--submit` to each job. Wait for each stage to complete before starting the next. The fit, worker and reduction jobs use CPU Upgrade. Temporary shards require about 83 GB of staging space. Keep the codebook and final aggregate for reproducibility.
 
 ```bash
 B=OWNER/dualengram-staging
@@ -66,6 +67,8 @@ python prepare_jobs.py merge --bucket "$B"
 Each command below starts one billed H200 job when submitted. The dual models should reuse their matched sentence model's bank once both `bank.pt` and `metrics.json` are available. The launcher pins that model revision and passes the Hugging Face credential as a Jobs secret. Inference checkpoints omit optimizer state.
 
 ```bash
+python launch.py --arm plain --repo OWNER/PROJECT-Plain
+python launch.py --arm token --repo OWNER/PROJECT-Token
 python launch.py --arm sentence --strategy mean --reference-bucket "$B" --repo OWNER/PROJECT-Sentence
 python launch.py --arm sentence --strategy sampled --reference-bucket "$B" --repo OWNER/PROJECT-Sentence-Sampled
 python launch.py --arm both --strategy mean --bank-repo OWNER/PROJECT-Sentence --repo OWNER/PROJECT-Both

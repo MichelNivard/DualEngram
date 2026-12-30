@@ -188,10 +188,14 @@ def make_memory(args, source, device):
 class Packed:
     """One block of full documents. All token positions use inclusive prefix events."""
 
-    def __init__(self, part, bank, mode):
-        self.tokens = torch.as_tensor(part.tokens.astype(np.int32), device=bank.device)
+    def __init__(self, part, bank, mode, device=None):
+        device = bank.device if bank is not None else device
+        self.tokens = torch.as_tensor(part.tokens.astype(np.int32), device=device)
+        self.starts = torch.as_tensor(part.next_starts, device=device)
+        if bank is None:
+            self.indices = self.features = None
+            return
         self.indices = torch.as_tensor(part.sentence_ids + 1, device=bank.device)
-        self.starts = torch.as_tensor(part.next_starts, device=bank.device)
         # 0 = no completed sentence. Row t becomes visible at the closing token of t.
         self.features = F.pad(bank.lookup(part.embeddings, mode=mode), (0, 0, 1, 0))
         if bank.device.type == "cuda":
@@ -203,15 +207,21 @@ class Packed:
             stop = start + width
             x = self.tokens[start:stop].view(n, context)
             y = self.tokens[start + 1 : stop + 1].view(n, context).long()
-            indices = self.indices[start:stop].view(n, context)
+            indices = (
+                None
+                if self.indices is None
+                else self.indices[start:stop].view(n, context)
+            )
             first = self.starts[start:stop].view(n, context)
             yield x, y, self.features, indices, first
 
 
-def stream(source, bank, args):
+def stream(source, bank, args, device=None):
     for part in source("train"):
         # Discard only the incomplete final microbatch per preprocessing block.
-        yield from Packed(part, bank, args.read).chunks(args.batch, args.context)
+        yield from Packed(part, bank, args.read, device).chunks(
+            args.batch, args.context
+        )
 
 
 def validation_parts(source, args):
@@ -230,13 +240,14 @@ def validation_parts(source, args):
 def evaluate(model, parts, bank, args, mode, limit):
     model.eval()
     seen = 0
-    totals = torch.zeros(4, device=bank.device, dtype=torch.float64)
+    device = model.word.weight.device
+    totals = torch.zeros(4, device=device, dtype=torch.float64)
     for part in parts:
-        for x, y, feat, ids, first in Packed(part, bank, mode).chunks(
+        for x, y, feat, ids, first in Packed(part, bank, mode, device).chunks(
             args.batch, args.context
         ):
             with torch.autocast(
-                "cuda", dtype=torch.bfloat16, enabled=bank.device.type == "cuda"
+                "cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"
             ):
                 logits = model(x, feat, ids)
                 nll = F.cross_entropy(
@@ -302,7 +313,8 @@ def execute(args):
             name=torch.cuda.get_device_name(),
             torch=str(torch.__version__),
         )
-    enc = CorpusEncoder(potion_dir=args.potion_dir)
+    no_sentence = args.arm in ("plain", "token")
+    enc = CorpusEncoder(potion_dir=args.potion_dir, plain=no_sentence)
 
     def source(split):
         if args.smoke and args.fixture:
@@ -326,23 +338,26 @@ def execute(args):
                 seed=91,
             )
 
-    bank, path = make_memory(args, source, device)
-    log(stage="bank_ready", **bank.stats(), elapsed_s=round(elapsed(), 2))
+    bank, path = (None, None) if no_sentence else make_memory(args, source, device)
+    if bank is not None:
+        log(stage="bank_ready", **bank.stats(), elapsed_s=round(elapsed(), 2))
     torch.manual_seed(args.seed)
-    cfg = Config(context=args.context, token=args.arm == "both")
+    cfg = Config(
+        context=args.context,
+        token=args.arm in ("token", "both"),
+        sentence=not no_sentence,
+    )
     if args.smoke:
         cfg = dataclasses.replace(
             cfg, width=48, heads=3, depth=2, buckets=1024, token_dim=12
         )
     model = Model(cfg).to(device)
     stats = dict(
-        bank=bank.stats(),
         dense=sum(x.numel() for x in model.dense_parameters()),
         token_table=model.slots.weight.numel() if cfg.token else 0,
         seed=args.seed,
         torch=str(torch.__version__),
         data_revision=REVISION,
-        encoder_revision=POTION_REV,
         batch=args.batch,
         accumulation=args.accum,
         context=cfg.context,
@@ -351,6 +366,8 @@ def execute(args):
         muon_lr=args.muon_lr,
         adam_lr=args.adam_lr,
     )
+    if bank is not None:
+        stats.update(bank=bank.stats(), encoder_revision=POTION_REV)
     report = dict(
         arm=args.arm,
         step=0,
@@ -370,7 +387,7 @@ def execute(args):
         revision=os.environ.get("DUAL_REVISION", "local"),
     )
     val = validation_parts(source, args)
-    train = iter(stream(source, bank, args))
+    train = iter(stream(source, bank, args, device))
     opts = build_optimizers(
         model, muon_lr=args.muon_lr, adam_lr=args.adam_lr, token_lr=args.slot_lr
     )
@@ -452,7 +469,7 @@ def execute(args):
             and not done
             and elapsed() - base < budget - 20
         ):
-            assess(["next"], min(args.val_tokens, 131072))
+            assess(["off" if no_sentence else "next"], min(args.val_tokens, 131072))
             if tokens >= next_val:
                 next_val += args.eval_interval
         if elapsed() >= checkpoint_at and not done and elapsed() - base < budget - 120:
@@ -465,7 +482,10 @@ def execute(args):
     if not step:
         raise RuntimeError("No training steps completed")
     report.update(step=step, tokens=tokens)
-    assess(["next", "off", "shuffled", "key", "mean"], args.val_tokens)
+    assess(
+        ["off"] if no_sentence else ["next", "off", "shuffled", "key", "mean"],
+        args.val_tokens,
+    )
     report.update(elapsed_s=round(elapsed(), 2))
     if device.type == "cuda":
         report["peak_bytes"] = torch.cuda.max_memory_allocated()
@@ -475,7 +495,9 @@ def execute(args):
 
 def parse(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--arm", choices=["sentence", "both"], required=True)
+    p.add_argument(
+        "--arm", choices=["plain", "token", "sentence", "both"], required=True
+    )
     p.add_argument("--out", type=Path, default=Path("result"))
     p.add_argument(
         "--repo", help="Pre-created Hugging Face model repo. Omit for local only."
@@ -508,6 +530,10 @@ def parse(argv=None):
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--fixture", action="store_true")
     a = p.parse_args(argv)
+    if a.arm in ("plain", "token") and (
+        a.bank_repo or a.reference_bucket or a.read != "next" or a.strategy != "mean"
+    ):
+        p.error("This arm does not accept a sentence memory")
     if a.smoke:
         if a.repo or a.bank_repo or a.reference_bucket:
             p.error("Smoke tests are local only")

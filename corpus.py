@@ -35,7 +35,7 @@ POTION_REV = "bf8b056651a2c21b8d2565580b8569da283cab23"
 class CorpusBatch:
     tokens: np.ndarray           # [N] uint16, BOS before each document
     sentence_ids: np.ndarray     # [N] int32, -1 if no sentence in doc has ended
-    embeddings: np.ndarray       # [S,256] float32, normalized frozen Potion output
+    embeddings: np.ndarray       # [S,256] normalized Potion output, [0,256] in plain mode
     boundaries: np.ndarray       # [N] bool, true on closing punctuation token
     doc_starts: np.ndarray       # [N] bool, true on BOS
     sentence_starts: np.ndarray  # [S] bool, true on first sentence in each document
@@ -50,6 +50,8 @@ class CorpusBatch:
 
     def pairs(self):
         """One-sentence address and successor. Never cross documents."""
+        if not len(self.embeddings):
+            return self.embeddings, self.embeddings
         ok = ~self.sentence_starts[1:]
         return self.embeddings[:-1][ok], self.embeddings[1:][ok]
 
@@ -71,10 +73,20 @@ def _load_potion(potion_dir):
 class CorpusEncoder:
     """One read-only encoder shared by CPU threads. Also usable in generation."""
 
-    def __init__(self, potion_dir=None, *, model=None):
+    def __init__(self, potion_dir=None, *, model=None, plain=False):
         os.environ.setdefault("RAYON_NUM_THREADS", str(min(8, os.cpu_count() or 1)))
         import tiktoken
         self.codec = tiktoken.get_encoding("gpt2")
+        self.plain = plain
+        if plain:
+            # Keep evaluation masks identical without loading Potion, decoding
+            # any token stream, or allocating the sentence-level text.
+            self.model = None
+            self.is_boundary = np.zeros(VOCAB_SIZE, dtype=bool)
+            for piece in self.codec.token_byte_values():
+                if b"." in piece or b"!" in piece or b"?" in piece:
+                    self.is_boundary[self.codec.encode_single_token(piece)] = True
+            return
         self.model = model if model is not None else _load_potion(potion_dir)
         self.token_bytes = [self.codec.decode_single_token_bytes(i) for i in range(BOS)] + [b""]
         self.byte_counts = np.array([len(t) for t in self.token_bytes], dtype=np.int32)
@@ -92,7 +104,7 @@ class CorpusEncoder:
         a = np.asarray(ids)
         if a.ndim != 1 or not len(a) or a[0] != BOS or a.min() < 0 or a.max() >= VOCAB_SIZE:
             raise ValueError("Provide 1-D GPT-2 IDs with BOS (50256) at index 0")
-        raw = b"".join(self.token_bytes[i] for i in a)
+        raw = None if self.plain else b"".join(self.token_bytes[i] for i in a)
         return self._align(a.astype(np.uint16), raw)
 
     def encode_docs(self, docs):
@@ -105,7 +117,8 @@ class CorpusEncoder:
             tokens[p] = BOS
             tokens[p + 1:p + 1 + len(seq)] = seq
             p += 1 + len(seq)
-        return self._align(tokens, "".join(docs).encode("utf-8"))
+        raw = None if self.plain else "".join(docs).encode("utf-8")
+        return self._align(tokens, raw)
 
     def _align(self, tokens, raw):
         starts = tokens == BOS
@@ -113,10 +126,13 @@ class CorpusEncoder:
         # The events alternate between BOS (reset to -1) and completed sentences.
         events = np.flatnonzero(starts | ends)
         reset = starts[events]
+        first = reset[:-1][~reset[1:]]
+        if self.plain:
+            return CorpusBatch(tokens, np.full(len(tokens), -1, dtype=np.int32),
+                               np.empty((0, EMBED_DIM), dtype=np.float32), ends, starts, first)
         event_ids = np.cumsum(~reset, dtype=np.int32) - 1
         event_ids[reset] = -1
         sent_ids = np.repeat(event_ids, np.diff(events, append=len(tokens)))
-        first = reset[:-1][~reset[1:]]
         # Byte offsets work for token boundaries inside multibyte Unicode.
         offsets = self.byte_counts[tokens].cumsum(dtype=np.int64)[events]
         left, right = offsets[:-1][~reset[1:]], offsets[1:][~reset[1:]]

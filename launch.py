@@ -58,7 +58,9 @@ def package(files=FILES):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--arm", choices=["sentence", "both"], required=True)
+    p.add_argument(
+        "--arm", choices=["plain", "token", "sentence", "both"], required=True
+    )
     p.add_argument(
         "--repo",
         required=True,
@@ -82,6 +84,11 @@ def main():
     )
     p.add_argument("--no-compile", action="store_true")
     args = p.parse_args()
+    no_sentence = args.arm in ("plain", "token")
+    if no_sentence and (
+        args.bank_repo or args.reference_bucket or args.strategy != "mean"
+    ):
+        p.error("This arm does not use a sentence bank")
     if not 600 <= args.seconds <= 7200:
         p.error("Expected between ten minutes and two hours")
     reserve = min(360, args.seconds // 4)
@@ -134,7 +141,7 @@ def main():
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     }
     print(
-        f"{args.arm} ({args.strategy}) -> {args.repo}, one H200, {args.seconds - reserve}s cutoff, {timeout}s timeout, SHA256 {digest}",
+        f"{args.arm} ({args.strategy if not no_sentence else 'none'}) -> {args.repo}, one H200, {args.seconds - reserve}s cutoff, {timeout}s timeout, SHA256 {digest}",
         flush=True,
     )
     if not args.submit:
@@ -173,7 +180,9 @@ def main():
     price = next(h for h in api.list_jobs_hardware() if h.name == "h200")
     if price.unit_label != "minute" or price.unit_cost_micro_usd * 60 > 5_000_000:
         p.error("H200 pricing changed, expected at most $5 per hour")
-    title = "dualengram-100m-" + args.strategy + "-" + args.arm
+    title = "dualengram-100m-" + (
+        args.arm if no_sentence else args.strategy + "-" + args.arm
+    )
     if any(
         (getattr(job, "labels", {}) or {}).get("name") == title
         for job in api.list_jobs(status=["RUNNING", "SCHEDULING"])

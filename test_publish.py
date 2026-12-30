@@ -4,7 +4,7 @@ import json
 import tempfile
 import threading
 import unittest
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -91,6 +91,74 @@ class PublisherTests(unittest.TestCase):
         self.assertIn("DualEngram/tree/abc1234", card)
         self.assertIn("generate.py", card)
         self.assertIn("Final", card)
+
+    def test_plain_no_memory_or_upload(self):
+        cfg = replace(self.cfg, token=False, sentence=False)
+        net = Model(cfg)
+        self.metrics["arm"] = "plain"
+        del self.metrics["stats"]["bank"]
+        self.metrics["stats"]["token_table"] = 0
+        self.metrics["evaluations"][0]["mode"] = "plain"
+        with patch("publish._validate_bank", side_effect=AssertionError):
+            p = Publisher(self.repo, self.out, "plain", cfg, None, "abc1234")
+            self.assertIsNone(p._pending)
+            self.assertTrue(p.progress(self.metrics))
+            self.assertTrue(p.checkpoint(net, self.metrics, final=True))
+        files = {"model.safetensors", "config.json", "metrics.json", "README.md"}
+        self.assertEqual([set(c) for c in self.commits], [{"metrics.json"}, files])
+        self.assertEqual({f.name for f in self.out.iterdir()}, files)
+        self.assertEqual(json.loads(self.commits[-1]["config.json"]), asdict(cfg))
+        self.assertEqual(json.loads(self.commits[-1]["metrics.json"]), self.metrics)
+        card = self.commits[-1]["README.md"].decode()
+        self.assertIn("Plain Transformer baseline", card)
+        self.assertIn("generate.py", card)
+        self.assertNotIn("bank.pt", card)
+        self.assertNotIn("retrieval", card)
+        restored = Model(cfg)
+        restored.load_state_dict(load_file(self.out / "model.safetensors"), strict=True)
+        for key, tensor in net.state_dict().items():
+            torch.testing.assert_close(restored.state_dict()[key], tensor)
+
+    def test_token_memory_only(self):
+        cfg = replace(self.cfg, token=True, sentence=False)
+        net = Model(cfg)
+        self.metrics["arm"] = "token"
+        del self.metrics["stats"]["bank"]
+        self.metrics["stats"]["token_table"] = net.slots.weight.numel()
+        self.metrics["evaluations"][0]["mode"] = "off"
+        with patch("publish._validate_bank", side_effect=AssertionError):
+            p = Publisher(self.repo, self.out, "token", cfg, None, "abc1234")
+            self.assertIsNone(p._pending)
+            self.assertTrue(p.checkpoint(net, self.metrics, final=True))
+        files = {"model.safetensors", "config.json", "metrics.json", "README.md"}
+        self.assertEqual([set(c) for c in self.commits], [files])
+        self.assertEqual({f.name for f in self.out.iterdir()}, files)
+        self.assertEqual(json.loads(self.commits[0]["config.json"]), asdict(cfg))
+        self.assertEqual(json.loads(self.commits[0]["metrics.json"]), self.metrics)
+        card = self.commits[0]["README.md"].decode()
+        self.assertIn("Token memory only", card)
+        self.assertIn(f"{net.slots.weight.numel():,} BF16 values", card)
+        self.assertIn(f"{net.slots.weight.nbytes:,} bytes", card)
+        self.assertIn("--mode off", card)
+        self.assertNotIn("bank.pt", card)
+        restored = Model(cfg)
+        restored.load_state_dict(load_file(self.out / "model.safetensors"), strict=True)
+        torch.testing.assert_close(restored.slots.weight, net.slots.weight)
+
+    def test_mismatched_plain_config(self):
+        cfg = replace(self.cfg, token=False, sentence=False)
+        for arm, config, path in (
+            ("plain", self.cfg, None),
+            ("plain", cfg, self.path),
+            ("both", self.cfg, None),
+            ("sentence", cfg, self.path),
+            ("token", cfg, None),
+            ("token", replace(cfg, token=True), self.path),
+            ("token", self.cfg, None),
+        ):
+            with self.assertRaises(ValueError):
+                Publisher(self.repo, self.out, arm, config, path, "abc1234")
+        self.api_cls.assert_not_called()
 
     def test_nonblocking_freeze_and_allowlist(self):
         self.out.mkdir()
