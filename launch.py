@@ -1,0 +1,143 @@
+"""Explicit one-job launcher. The default is a dry run. No automatic retries."""
+
+import argparse
+import base64
+import hashlib
+import io
+import re
+import subprocess
+import zipfile
+from pathlib import Path
+
+from huggingface_hub import HfApi, get_token
+
+IMAGE = "nvcr.io/nvidia/pytorch:25.06-py3"
+FILES = ["train.py", "network.py", "bank.py", "publish.py", "corpus.py", "requirements.txt"]
+ROOT = Path(__file__).resolve().parent
+BOOT = """
+import os, base64, hashlib, io, subprocess, sys, tempfile, time, zipfile
+os.environ["DUAL_START"] = str(time.time())
+os.chdir(tempfile.mkdtemp(prefix="dualengram-"))
+raw = base64.b64decode(os.environ.pop("DUAL_SOURCE"))
+if hashlib.sha256(raw).hexdigest()!=os.environ["DUAL_DIGEST"]:
+    raise RuntimeError("Training source checksum mismatch")
+with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+    archive.extractall()
+print("Installing DualEngram dependencies",flush=True)
+setup = dict(os.environ)
+setup.pop("HF_TOKEN",None)
+subprocess.run([sys.executable,"-m","pip","install","--disable-pip-version-check",
+                "--no-input","-q","-r","requirements.txt"],check=True,env=setup)
+os.execv(sys.executable,[sys.executable,"-u","train.py",*sys.argv[1:]])
+"""
+
+
+def package():
+    # Use an explicit allowlist to keep inputs, outputs and credentials out.
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name in FILES:
+            z = zipfile.ZipInfo(name)
+            z.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(z, (ROOT / name).read_bytes())
+    raw = buffer.getvalue()
+    return base64.b64encode(raw).decode(), hashlib.sha256(raw).hexdigest()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--arm", choices=["sentence", "both"], required=True)
+    p.add_argument(
+        "--repo", required=True, help="Existing public model repository under your HF account"
+    )
+    p.add_argument("--bank-repo", help="Pin and reuse bank.pt from this public model")
+    p.add_argument("--seconds", type=int, default=7200)
+    p.add_argument("--revision", help="Git SHA corresponding to the checkout")
+    p.add_argument("--submit", action="store_true", help="Submit one paid job, otherwise dry run")
+    p.add_argument("--no-compile", action="store_true")
+    args = p.parse_args()
+    if not 600 <= args.seconds <= 7200:
+        p.error("Expected between ten minutes and two hours")
+    code, digest = package()
+    revision = (
+        args.revision
+        or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    )
+    if not re.fullmatch(r"[a-f0-9]{40}", revision):
+        p.error("Provide the Git commit SHA")
+    cmd = [
+        "python",
+        "-u",
+        "-c",
+        BOOT,
+        "--arm",
+        args.arm,
+        "--repo",
+        args.repo,
+        "--seconds",
+        str(args.seconds),
+        "--reserve",
+        str(min(360, args.seconds // 4)),
+    ]
+    if args.no_compile:
+        cmd += ["--no-compile"]
+    env = {
+        "DUAL_SOURCE": code,
+        "DUAL_DIGEST": digest,
+        "DUAL_REVISION": revision,
+        "RAYON_NUM_THREADS": "7",
+        "OMP_NUM_THREADS": "2",
+        "MKL_NUM_THREADS": "2",
+        "HF_HUB_DISABLE_PROGRESS_BARS": "1",
+        "HF_HUB_DOWNLOAD_TIMEOUT": "120",
+        "HF_HUB_ETAG_TIMEOUT": "30",
+        "TOKENIZERS_PARALLELISM": "true",
+        "PYTHONUNBUFFERED": "1",
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+    }
+    print(
+        f"{args.arm} -> {args.repo}, one H200, {args.seconds}s timeout, SHA256 {digest}", flush=True
+    )
+    if not args.submit:
+        print("Dry run only. Add --submit to start billed compute.")
+        return
+    token = get_token()
+    if not token:
+        p.error("Authenticate once with hf auth login")
+    api = HfApi(token=token)
+    user = api.whoami()["name"]
+    dest = api.model_info(args.repo)
+    if dest.private or not dest.id.startswith(user + "/") or dest.id != args.repo:
+        p.error("Expected your own public destination")
+    if any(f.rfilename in ("model.safetensors", "metrics.json", "bank.pt") for f in dest.siblings):
+        p.error("Use a fresh destination to avoid overwriting a previous run")
+    if args.bank_repo:
+        bank = api.model_info(args.bank_repo)
+        if bank.private or not any(f.rfilename == "bank.pt" for f in bank.siblings):
+            p.error("Bank unavailable")
+        cmd.extend(["--bank-repo", bank.id, "--bank-revision", bank.sha])
+    price = next(h for h in api.list_jobs_hardware() if h.name == "h200")
+    if price.unit_label != "minute" or price.unit_cost_micro_usd * 60 > 5_000_000:
+        p.error("H200 pricing changed, expected at most $5 per hour")
+    title = "dualengram-100m-" + args.arm
+    if any(
+        (getattr(job, "labels", {}) or {}).get("name") == title
+        for job in api.list_jobs(status=["RUNNING", "SCHEDULING"])
+    ):
+        p.error("There is already an active job with this name")
+    job = api.run_job(
+        image=IMAGE,
+        command=cmd,
+        env=env,
+        secrets={"HF_TOKEN": token},
+        flavor="h200",
+        timeout=args.seconds,
+        attempts=1,
+        name=title,
+        namespace=user,
+    )
+    print(job.url, flush=True)
+
+
+if __name__ == "__main__":
+    main()
